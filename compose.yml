@@ -505,9 +505,17 @@ services:
       - *dev-reload
     command: "python /opt/openrelik-dev/reload.py /openrelik/src /opt/openrelik-libs -- celery --app=src.app worker --task-events --concurrency=4 --loglevel=INFO -Q openrelik-worker-capa"
 
+  # Runs natively (no platform: linux/amd64) because DuckDB ships arm64 wheels
+  # and its x86_64 wheel segfaults under QEMU emulation on Apple silicon.
   worker-duckdb:
-    <<: *worker
     profiles: [workers, duckdb]
+    restart: always
+    environment:
+      REDIS_URL: redis://redis:6379
+      PYTHONPATH: /opt/openrelik-libs
+    depends_on:
+      redis:
+        condition: service_healthy
     build:
       context: ./workers/duckdb
       dockerfile: Dockerfile

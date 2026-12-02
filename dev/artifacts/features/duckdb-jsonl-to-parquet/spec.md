@@ -31,12 +31,12 @@ Implements idea.md (#174).
 
 ## Tasks
 
-- [ ] T1: Clean up `workers/duckdb/pyproject.toml` (add `duckdb>=1.3.2,<2.0.0`, replace placeholder metadata, set `package = false` and `default-groups = ["test"]`) and update `workers/duckdb/uv.lock` (R1, R8).
-- [ ] T2: Clean up `workers/duckdb/src/app.py` (add Apache 2.0 header, remove unused `redis_client`) and implement `jsonl_to_parquet`, `_output_display_name`, `_convert_jsonl_to_parquet`, `COMPATIBLE_INPUTS`, and `TASK_METADATA` in `workers/duckdb/src/tasks.py` using `openrelik_common.logging.Logger` (R1, R2, R3, R4, R5, R6, R7, R8).
-- [ ] T3: Clean up `workers/duckdb/Dockerfile` (remove stale Poetry comments and unused `curl`, install `ca-certificates`, set `CMD` to `--app=src.app` and `--loglevel=INFO`), `workers/duckdb/openrelik.yaml`, `workers/duckdb/README.md`, and remove the obsolete DuckDB template bullet in `workers/AGENTS.md` (R8).
-- [ ] T4: Update `worker-duckdb` in `compose.yml` to run natively without `platform: linux/amd64` (R9).
-- [ ] T5: Replace the placeholder test in `workers/duckdb/tests/test_tasks.py` with unit tests covering task metadata, display-name stripping, heterogeneous and late-appearing columns, gzipped inputs, compression codecs, malformed JSON handling and cleanup, empty files, input filtering, piped upstream results, and `on_task_prerun` (R1, R2, R3, R4, R5, R6, R7).
-- [ ] T6: Run `uv run --locked pytest -ra --cov`, `.github/scripts/check-versions.py`, `.github/scripts/images.py check`, and verify `psort` (`json_line`) chained into `jsonl_to_parquet` in the local dev stack (R1, R2, R3, R8, R9).
+- [x] T1: Clean up `workers/duckdb/pyproject.toml` (add `duckdb>=1.3.2,<2.0.0`, replace placeholder metadata, set `package = false` and `default-groups = ["test"]`) and update `workers/duckdb/uv.lock` (R1, R8).
+- [x] T2: Clean up `workers/duckdb/src/app.py` (add Apache 2.0 header, remove unused `redis_client`) and implement `jsonl_to_parquet`, `_output_display_name`, `_convert_jsonl_to_parquet`, `COMPATIBLE_INPUTS`, and `TASK_METADATA` in `workers/duckdb/src/tasks.py` using `openrelik_common.logging.Logger` (R1, R2, R3, R4, R5, R6, R7, R8).
+- [x] T3: Clean up `workers/duckdb/Dockerfile` (remove stale Poetry comments and unused `curl`, install `ca-certificates`, set `CMD` to `--app=src.app` and `--loglevel=INFO`), `workers/duckdb/openrelik.yaml`, `workers/duckdb/README.md`, and remove the obsolete DuckDB template bullet in `workers/AGENTS.md` (R8).
+- [x] T4: Update `worker-duckdb` in `compose.yml` to run natively without `platform: linux/amd64` (R9).
+- [x] T5: Replace the placeholder test in `workers/duckdb/tests/test_tasks.py` with unit tests covering task metadata, display-name stripping, heterogeneous and late-appearing columns, gzipped inputs, compression codecs, malformed JSON handling and cleanup, empty files, input filtering, piped upstream results, and `on_task_prerun` (R1, R2, R3, R4, R5, R6, R7).
+- [x] T6: Run `uv run --locked pytest -ra --cov`, `.github/scripts/check-versions.py`, `.github/scripts/images.py check`, and verify `psort` (`json_line`) chained into `jsonl_to_parquet` in the local dev stack (R1, R2, R3, R8, R9).
 
 ## Tests
 
