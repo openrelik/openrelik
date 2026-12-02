@@ -21,15 +21,12 @@ WORKDIR /openrelik
 # Install the latest uv binaries
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
-# Copy dependency manifests and install dependencies
+# Copy dependency manifests and install runtime dependencies only
 COPY uv.lock pyproject.toml .python-version ./
-RUN uv sync --locked --no-install-project --no-dev
+RUN uv sync --locked --no-default-groups
 
 # Copy project files
 COPY . ./
-
-# Installing separately from its dependencies allows optimal layer caching
-RUN uv sync --locked --no-dev
 
 # Set PATH to use the virtual environment
 ENV PATH="/openrelik/.venv/bin:$PATH"

@@ -66,7 +66,7 @@ TASK_METADATA = {
             "label": "Ignore malformed JSON lines",
             "description": "Skip malformed JSON lines instead of failing the conversion.",
             "type": "checkbox",
-            "default_value": False,
+            "value": False,
             "required": False,
         },
     ],
@@ -173,14 +173,18 @@ def jsonl_to_parquet(
             meta={"warnings": "No compatible JSONL input files provided."},
         )
 
-    output_files = []
-    total_files = len(input_files)
-
-    for index, input_file in enumerate(input_files, start=1):
-        input_file_path = input_file.get("path")
-        if not input_file_path:
+    valid_input_files = []
+    for input_file in input_files:
+        if not input_file.get("path"):
             logger.warning(f"Skipping input file with no path: {input_file}")
             continue
+        valid_input_files.append(input_file)
+
+    output_files = []
+    total_files = len(valid_input_files)
+
+    for index, input_file in enumerate(valid_input_files, start=1):
+        input_file_path = input_file["path"]
 
         output_file = create_output_file(
             output_path,
@@ -198,8 +202,9 @@ def jsonl_to_parquet(
                 ignore_errors=ignore_errors,
             )
         except Exception:
-            if os.path.exists(output_file.path):
-                os.remove(output_file.path)
+            for path in [*(f["path"] for f in output_files), output_file.path]:
+                if os.path.exists(path):
+                    os.remove(path)
             raise
 
         output_files.append(output_file.to_dict())

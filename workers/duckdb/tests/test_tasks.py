@@ -235,6 +235,32 @@ def test_jsonl_to_parquet_malformed_fails_and_cleans_up(mock_telemetry, tmp_path
 
 
 @mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_multi_file_failure_cleans_up_earlier_outputs(
+    mock_telemetry, tmp_path
+):
+    """A failure on a later file removes Parquet files already written in the batch."""
+    valid_file = tmp_path / "valid.jsonl"
+    valid_file.write_text('{"a": 1}\n', encoding="utf-8")
+    malformed_file = tmp_path / "malformed.jsonl"
+    malformed_file.write_text('{"a": 1}\nnot valid json\n', encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        with pytest.raises(duckdb.InvalidInputException):
+            tasks.jsonl_to_parquet.run(
+                input_files=[
+                    {"path": str(valid_file), "display_name": "valid.jsonl"},
+                    {"path": str(malformed_file), "display_name": "malformed.jsonl"},
+                ],
+                output_path=str(output_dir),
+                workflow_id="wf-multi-fail",
+            )
+
+    assert list(output_dir.iterdir()) == []
+
+
+@mock.patch("src.tasks.telemetry")
 def test_jsonl_to_parquet_cleanup_on_write_failure(mock_telemetry, tmp_path):
     """If an error happens after the output file exists, the partial file is deleted."""
     input_file = tmp_path / "sample.jsonl"
@@ -313,17 +339,21 @@ def test_jsonl_to_parquet_filtering_multiple_and_missing_path(mock_telemetry, tm
     f_ndjson.write_text('{"x": 2}\n', encoding="utf-8")
     f_by_dtype = tmp_path / "c.raw"
     f_by_dtype.write_text('{"x": 3}\n', encoding="utf-8")
+    f_by_mime = tmp_path / "d.raw"
+    f_by_mime.write_text('{"x": 4}\n', encoding="utf-8")
     f_txt = tmp_path / "notes.txt"
     f_txt.write_text("not jsonl\n", encoding="utf-8")
     output_dir = tmp_path / "out"
     output_dir.mkdir()
 
     inputs = [
+        {"display_name": "missing_path_first.jsonl"},
         {"path": str(f_jsonl), "display_name": "a.jsonl"},
         {"path": str(f_ndjson), "display_name": "b.ndjson"},
         {"path": str(f_by_dtype), "display_name": "c.raw", "data_type": "cloud-logs:gcp:jsonl"},
+        {"path": str(f_by_mime), "display_name": "d.raw", "mime_type": "application/x-ndjson"},
         {"path": str(f_txt), "display_name": "notes.txt", "mime_type": "text/plain"},
-        {"display_name": "missing_path.jsonl"},
+        {"display_name": "missing_path_last.jsonl"},
     ]
 
     with mock.patch.object(tasks.jsonl_to_parquet, "send_event") as mock_send_event:
@@ -335,9 +365,12 @@ def test_jsonl_to_parquet_filtering_multiple_and_missing_path(mock_telemetry, tm
 
     result = _decode_task_result(encoded)
     names = [f["display_name"] for f in result["output_files"]]
-    assert names == ["a.parquet", "b.parquet", "c.raw.parquet"]
-    assert result["meta"]["converted_files"] == 3
-    assert mock_send_event.call_count == 3
+    assert names == ["a.parquet", "b.parquet", "c.raw.parquet", "d.raw.parquet"]
+    assert result["meta"]["converted_files"] == 4
+    assert mock_send_event.call_args_list == [
+        mock.call("task-progress", data={"processed_files": i, "total_files": 4})
+        for i in range(1, 5)
+    ]
 
 
 @mock.patch("src.tasks.telemetry")

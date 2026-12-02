@@ -22,7 +22,7 @@ openrelik-worker-duckdb:
       - OPENRELIK_PYDEBUG=0
     volumes:
       - ./data:/usr/share/openrelik/data
-    command: "celery --app=src.app worker --task-events --concurrency=4 --loglevel=INFO -Q openrelik-worker-duckdb"
+    command: "celery --app=src.app worker --task-events --concurrency=1 --loglevel=INFO -Q openrelik-worker-duckdb"
     # ports:
       # - 5678:5678 # For debugging purposes.
 ```
