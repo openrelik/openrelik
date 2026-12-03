@@ -14,20 +14,26 @@
 
 import contextlib
 import gc
+import json
+import os
+import subprocess
 import sys
 import threading
 import time
 import unittest
-import subprocess
-from fakeredis import FakeStrictRedis
 from pathlib import Path
 from redis.exceptions import ConnectionError as RedisConnectionError
 from unittest.mock import patch
 
+from fakeredis import FakeStrictRedis
+
 from openrelik_worker_common import mount_utils
 
 
-@unittest.skipIf(sys.platform != "linux", "Linux-only integration tests requiring loop/NBD devices and root/sudo privileges")
+@unittest.skipIf(
+    sys.platform != "linux",
+    "Linux-only integration tests requiring loop/NBD devices and root/sudo privileges",
+)
 class Utils(unittest.TestCase):
     """Test the mount utils functions."""
 
@@ -53,6 +59,14 @@ class Utils(unittest.TestCase):
         if Path(path).resolve().is_file():
             raise AssertionError(f"File exists: {path}")
 
+    def assertFileIsReadOnly(self, path):
+        """Helper function to check that a mounted file cannot be written."""
+        if not os.statvfs(path).f_flag & os.ST_RDONLY:
+            raise AssertionError(f"Mount is not read-only: {path}")
+        with self.assertRaises(OSError):
+            with open(path, "w") as handle:
+                handle.write("openrelik")
+
     def test_BlkInfo(self):
         bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
         bd.setup()
@@ -62,17 +76,15 @@ class Utils(unittest.TestCase):
         # lsblk output varies by util-linux version: unmounted devices report
         # "mountpoints": [null] on older releases and [] on newer ones.
         self.assertIn(dev.pop("mountpoints", []), ([], [None]))
-        self.assertEqual(
-            dev,
-            {
-                "name": "loop0",
-                "maj:min": "7:0",
-                "rm": False,
-                "size": 1048576,
-                "ro": True,
-                "type": "loop",
-            },
-        )
+        # The loop number depends on what the host has free, so compare against
+        # the device losetup actually allocated.
+        self.assertEqual(dev["name"], os.path.basename(bd.blkdevice))
+        self.assertRegex(dev["maj:min"], r"^7:\d+$")
+        self.assertFalse(dev["rm"])
+        self.assertEqual(dev["size"], 1048576)
+        self.assertTrue(dev["ro"])
+        self.assertEqual(dev["type"], "loop")
+        bd.umount()
 
     @patch("openrelik_worker_common.mount_utils.BlockDevice._losetup")
     @patch("openrelik_worker_common.mount_utils.subprocess.run")
@@ -178,15 +190,24 @@ class Utils(unittest.TestCase):
         hostname = mount_utils.BlockDevice._get_hostname(None)
         self.assertEqual(hostname, "mynodename")
 
-    def test_NbdSetup(self):
-        bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
+    @patch.object(mount_utils.BlockDevice, "_is_important_partition")
+    @patch.object(mount_utils.BlockDevice, "_get_free_nbd_device")
+    def test_NbdSetup(self, mock_nbd, mock_important):
+        mock_nbd.return_value = "/dev/nbd0"
+        mock_important.return_value = False
+
+        bd = mount_utils.BlockDevice("./test_data/image_with_partitions.qcow2")
         bd.setup()
-        self.assertEqual(bd.blkdevice, "/dev/loop0")
+        self.assertEqual(bd.blkdevice, "/dev/nbd0")
+        bd.umount()
 
     def test_LoSetup(self):
         bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
         bd.setup()
-        self.assertEqual(bd.blkdevice, "/dev/loop0")
+        self.assertTrue(bd.blkdevice.startswith("/dev/loop"))
+        self.assertTrue(os.path.exists(bd.blkdevice))
+        bd.umount()
+        self.assertIsNone(bd.blkdevice)
 
     def test_LoSetupFail(self):
         with self.assertRaises(RuntimeError) as e:
@@ -196,16 +217,112 @@ class Utils(unittest.TestCase):
             "image_path does not exist: imagedoesnotexist",
         )
 
-    def test_MountLVM2Member(self):
+    def test_MountLVM2MemberUnformattedLV(self):
         bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
         bd.setup()
+        # The logical volume has no filesystem, so its mapping is created,
+        # probed, and removed during setup.
+        self.assertEqual(bd.dm_devices, [])
         bd.mountroot = self.mountroot
-        # "LVM2_member" fstype is not in the list of partitions, see FR at
-        # https://github.com/openrelik/openrelik-workers/issues/201
-        # So nothing is mounted from this test image.
         bd.mount()
         self.assertEqual(bd.mountpoints, [])
         bd.umount()
+        self.assertEqual(bd.dm_devices, [])
+
+    def test_MountLVMWholeDiskExt4(self):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm_whole_ext4.img")
+        bd.setup()
+        bd.mountroot = self.mountroot
+        bd.mount()
+
+        self.assertEqual(len(bd.dm_devices), 1)
+        self.assertEqual(len(bd.mountpoints), 1)
+        for folder in bd.mountpoints:
+            self.assertFileExists(f"{folder}/testfile.txt")
+            self.assertFileIsReadOnly(f"{folder}/testfile.txt")
+
+        bd.umount()
+        self.assertEqual(bd.dm_devices, [])
+
+    def test_MountLVMPartitionExt4(self):
+        bd = mount_utils.BlockDevice(
+            "./test_data/image_lvm_partition_ext4.img", min_partition_size=1
+        )
+        bd.setup()
+        bd.mountroot = self.mountroot
+        bd.mount()
+
+        self.assertEqual(len(bd.dm_devices), 1)
+        self.assertEqual(len(bd.mountpoints), 1)
+        for folder in bd.mountpoints:
+            self.assertFileExists(f"{folder}/testfile.txt")
+            self.assertFileIsReadOnly(f"{folder}/testfile.txt")
+
+        bd.umount()
+        self.assertEqual(bd.dm_devices, [])
+
+    @patch.object(mount_utils.BlockDevice, "_get_free_nbd_device")
+    def test_MountLVMWholeDiskQcow2(self, mock_nbd):
+        mock_nbd.return_value = "/dev/nbd0"
+
+        bd = mount_utils.BlockDevice("./test_data/image_lvm_whole_ext4.qcow2")
+        bd.setup()
+        bd.mountroot = self.mountroot
+        bd.mount()
+
+        self.assertEqual(len(bd.dm_devices), 1)
+        self.assertEqual(len(bd.mountpoints), 1)
+        for folder in bd.mountpoints:
+            self.assertFileExists(f"{folder}/testfile.txt")
+            self.assertFileIsReadOnly(f"{folder}/testfile.txt")
+
+        bd.umount()
+        self.assertEqual(bd.dm_devices, [])
+
+    def test_MountLVMStripedExt4(self):
+        bd = mount_utils.BlockDevice(
+            "./test_data/image_lvm_striped_ext4.img", min_partition_size=1
+        )
+        bd.setup()
+        bd.mountroot = self.mountroot
+        bd.mount()
+
+        self.assertEqual(len(bd.dm_devices), 1)
+        self.assertEqual(len(bd.mountpoints), 1)
+        for folder in bd.mountpoints:
+            self.assertFileExists(f"{folder}/testfile.txt")
+            self.assertFileIsReadOnly(f"{folder}/testfile.txt")
+
+        bd.umount()
+        self.assertEqual(bd.dm_devices, [])
+
+    def test_ConcurrentMountSameImage(self):
+        bd1 = mount_utils.BlockDevice("./test_data/image_lvm_whole_ext4.img")
+        bd2 = mount_utils.BlockDevice("./test_data/image_lvm_whole_ext4.img")
+        bd1.setup()
+        bd1.mountroot = self.mountroot
+        bd1.mount()
+        try:
+            bd2.setup()
+            bd2.mountroot = self.mountroot
+            bd2.mount()
+            try:
+                self.assertEqual(len(bd1.dm_devices), 1)
+                self.assertEqual(len(bd2.dm_devices), 1)
+                self.assertNotEqual(bd1.dm_devices, bd2.dm_devices)
+                contents = []
+                for folder in bd1.mountpoints + bd2.mountpoints:
+                    self.assertFileExists(f"{folder}/testfile.txt")
+                    self.assertFileIsReadOnly(f"{folder}/testfile.txt")
+                    contents.append(Path(f"{folder}/testfile.txt").read_bytes())
+                self.assertEqual(len(contents), 2)
+                self.assertEqual(contents[0], contents[1])
+            finally:
+                bd2.umount()
+        finally:
+            bd1.umount()
+        self.assertEqual(bd1.dm_devices, [])
+        self.assertEqual(bd2.dm_devices, [])
 
     def test_MountNoPartitions(self):
         bd = mount_utils.BlockDevice("./test_data/image_without_partitions.img")
@@ -391,9 +508,11 @@ class Utils(unittest.TestCase):
 
         mock_ewfmount.side_effect = _ewfmount
 
-        with self.assertLogs("openrelik_worker_common.mount_utils", level="ERROR"):
-            with self.assertRaises(RuntimeError) as e:
-                bd.setup()
+        with (
+            self.assertLogs("openrelik_worker_common.mount_utils", level="ERROR"),
+            self.assertRaises(RuntimeError) as e,
+        ):
+            bd.setup()
 
         self.assertEqual(str(e.exception), "losetup failed")
         mock_ewfumount.assert_called_once_with()
@@ -416,9 +535,7 @@ class Utils(unittest.TestCase):
         bd.mountroot = "/custom-mnt"
         raw_image_path = bd._ewfmount()
 
-        mock_mkdtemp.assert_called_once_with(
-            prefix="openrelik-ewf-", dir="/custom-mnt"
-        )
+        mock_mkdtemp.assert_called_once_with(prefix="openrelik-ewf-", dir="/custom-mnt")
         self.assertEqual(raw_image_path, "/custom-mnt/openrelik-ewf-test/ewf1")
 
     @patch("openrelik_worker_common.mount_utils.shutil.rmtree")
@@ -497,11 +614,12 @@ class Utils(unittest.TestCase):
         bd.setup()
         bd.mountroot = self.mountroot
 
+        missing_partition = f"{bd.blkdevice}p999"
         with self.assertRaises(RuntimeError) as e:
-            bd.mount(partition_name="/dev/loop0p999")
+            bd.mount(partition_name=missing_partition)
         self.assertEqual(
             str(e.exception),
-            "Error running mount: partition name /dev/loop0p999 not found",
+            f"Error running mount: partition name {missing_partition} not found",
         )
 
         bd.umount()
@@ -513,7 +631,7 @@ class Utils(unittest.TestCase):
         bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
         bd.setup()
         bd.mountroot = self.mountroot
-        bd.mount(partition_name="/dev/loop0p1")
+        bd.mount(partition_name=bd.partitions[0])
 
         for folder in bd.mountpoints:
             self.assertFileExists(f"{folder}/testfile.txt")
@@ -548,7 +666,10 @@ class Utils(unittest.TestCase):
 
         bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
         bd.setup()
-        self.assertEqual(bd.partitions, ["/dev/loop0p1", "/dev/loop0p2"])
+        self.assertEqual(
+            bd.partitions,
+            [f"{bd.blkdevice}p1", f"{bd.blkdevice}p2"],
+        )
 
     @patch("openrelik_worker_common.mount_utils.subprocess.run")
     def test_DetachDevice(self, mock_subprocess):
@@ -618,7 +739,7 @@ class Utils(unittest.TestCase):
             mount_utils.BlockDevice._required_tools_available(None)
         self.assertEqual(
             str(e.exception),
-            "Missing required tools: lsblk blkid mount qemu-nbd sudo fdisk ntfsinfo. Make sure you have the fdisk, qemu-utils and ntfs-3g packages installed!",
+            "Missing required tools: lsblk blkid blockdev mount qemu-nbd sudo fdisk ntfsinfo. Make sure you have the fdisk, qemu-utils and ntfs-3g packages installed!",
         )
 
     @patch("openrelik_worker_common.mount_utils.shutil.which")
@@ -626,6 +747,7 @@ class Utils(unittest.TestCase):
         mock_which.side_effect = [
             "/path/to/lsblk",
             None,
+            "/path/to/blockdev",
             "/path/to/mount",
             None,
             None,
@@ -640,6 +762,663 @@ class Utils(unittest.TestCase):
             str(e.exception),
             "Missing required tools: blkid qemu-nbd sudo. Make sure you have the fdisk, qemu-utils and ntfs-3g packages installed!",
         )
+
+    @staticmethod
+    def _pvs_row(
+        name="/dev/loop0",
+        pe_start=1048576,
+        vg_uuid="vg-uuid",
+        vg_name="openrelik-vg",
+    ):
+        return {
+            "pv_name": name,
+            "pv_uuid": "pv-uuid",
+            "vg_name": vg_name,
+            "vg_uuid": vg_uuid,
+            "pe_start": str(pe_start),
+            "pv_size": str(1024 * 1024 * 1024),
+        }
+
+    @staticmethod
+    def _lvs_row(
+        name="openrelik-lv1",
+        lv_uuid="lv-uuid",
+        vg_uuid="vg-uuid",
+        lv_size=8388608,
+        extent_size=4194304,
+        segtype="linear",
+        seg_start=0,
+        seg_size=8388608,
+        pe_ranges="/dev/loop0:0-1",
+        stripe_size=0,
+    ):
+        return {
+            "lv_name": name,
+            "lv_uuid": lv_uuid,
+            "vg_name": "openrelik-vg",
+            "vg_uuid": vg_uuid,
+            "lv_size": str(lv_size),
+            "vg_extent_size": str(extent_size),
+            "segtype": segtype,
+            "seg_start": str(seg_start),
+            "seg_size": str(seg_size),
+            "seg_pe_ranges": pe_ranges,
+            "stripe_size": str(stripe_size),
+        }
+
+    @patch.object(mount_utils.BlockDevice, "_get_fstype")
+    def test_IsLvm2Member(self, mock_fstype):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        mock_fstype.return_value = "LVM2_member"
+        self.assertTrue(bd._is_lvm2_member("/dev/loop0"))
+
+        mock_fstype.return_value = "ext4"
+        self.assertFalse(bd._is_lvm2_member("/dev/loop0"))
+
+    @patch("openrelik_worker_common.mount_utils.shutil.which")
+    def test_RequiredLvmToolsAvailable_all_tools_available(self, mock_which):
+        mock_which.return_value = "/path/to/tool"
+        result = mount_utils.BlockDevice._required_lvm_tools_available(None)
+        self.assertTrue(result)
+
+    @patch("openrelik_worker_common.mount_utils.shutil.which")
+    def test_RequiredLvmToolsAvailable_missing_tools(self, mock_which):
+        mock_which.side_effect = ["/path/to/pvs", None, "/path/to/dmsetup"]
+        with self.assertRaises(RuntimeError) as e:
+            mount_utils.BlockDevice._required_lvm_tools_available(None)
+        self.assertEqual(
+            str(e.exception),
+            "Missing required LVM tools: lvs. Make sure the lvm2 package is installed!",
+        )
+
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_LvmReport(self, mock_subprocess):
+        payload = {"report": [{"pv": [self._pvs_row()]}], "log": []}
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout=json.dumps(payload), stderr="", returncode=0
+        )
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        self.assertEqual(
+            bd._lvm_report("pvs", ["pv_name", "pe_start"], ["/dev/loop0"]),
+            [self._pvs_row()],
+        )
+        mock_subprocess.assert_called_once_with(
+            [
+                "sudo",
+                "pvs",
+                "--noheadings",
+                "--units",
+                "b",
+                "--nosuffix",
+                "--reportformat",
+                "json",
+                "--nohints",
+                "--devices",
+                "/dev/loop0",
+                "-o",
+                "pv_name,pe_start",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_LvmReportError(self, mock_subprocess):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="device not found", returncode=1
+        )
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        with self.assertRaises(RuntimeError) as e:
+            bd._lvm_report("pvs", ["pv_name"], ["/dev/loop0"])
+        self.assertIn("Error running pvs on /dev/loop0", str(e.exception))
+
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_LvmReportInvalidJson(self, mock_subprocess):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="not json", stderr="", returncode=0
+        )
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        with self.assertRaises(RuntimeError) as e:
+            bd._lvm_report("pvs", ["pv_name"], ["/dev/loop0"])
+        self.assertIn("Error parsing pvs JSON output", str(e.exception))
+
+    def test_ParsePeRanges(self):
+        self.assertEqual(
+            mount_utils.BlockDevice._parse_pe_ranges(
+                "/dev/loop0p1:0-10,/dev/loop0p2:20-30"
+            ),
+            [("/dev/loop0p1", 0, 10), ("/dev/loop0p2", 20, 30)],
+        )
+
+    @patch("openrelik_worker_common.mount_utils.os.path.exists")
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_GetFsTypeNoFilesystem(self, mock_subprocess, mock_exists):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="", returncode=2
+        )
+        mock_exists.return_value = True
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        with self.assertRaises(mount_utils.NoFilesystemError) as e:
+            bd._get_fstype("/dev/mapper/openrelik-test-1")
+        self.assertEqual(
+            str(e.exception),
+            "No filesystem found on /dev/mapper/openrelik-test-1",
+        )
+
+    @patch("openrelik_worker_common.mount_utils.os.path.exists")
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_GetFsTypeMissingDeviceIsNotNoFilesystemError(
+        self, mock_subprocess, mock_exists
+    ):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="", returncode=2
+        )
+        mock_exists.return_value = False
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        with self.assertRaises(RuntimeError) as e:
+            bd._get_fstype("/dev/mapper/openrelik-missing")
+        self.assertNotIsInstance(e.exception, mount_utils.NoFilesystemError)
+        self.assertEqual(
+            str(e.exception),
+            "Error running blkid on /dev/mapper/openrelik-missing:  ",
+        )
+
+    def test_BuildLvmTableLinear(self):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        lv = self._lvs_row()
+
+        self.assertEqual(
+            bd._build_lvm_table(lv, [lv], {"/dev/loop0": self._pvs_row()}),
+            "0 16384 linear /dev/loop0 2048",
+        )
+
+    def test_BuildLvmTableMultiSegment(self):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        lv = self._lvs_row()
+        segments = [
+            self._lvs_row(seg_start=0, seg_size=4194304, pe_ranges="/dev/loop0:0-0"),
+            self._lvs_row(
+                seg_start=4194304, seg_size=4194304, pe_ranges="/dev/loop0:1-1"
+            ),
+        ]
+
+        self.assertEqual(
+            bd._build_lvm_table(lv, segments, {"/dev/loop0": self._pvs_row()}),
+            "0 8192 linear /dev/loop0 2048\n"
+            "8192 8192 linear /dev/loop0 10240",
+        )
+
+    def test_BuildLvmTableStriped(self):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        lv = self._lvs_row(segtype="striped")
+        segment = self._lvs_row(
+            segtype="striped",
+            pe_ranges="/dev/loop0p1:0-0,/dev/loop0p2:0-0",
+            stripe_size=4194304,
+        )
+        pv_info = {
+            "/dev/loop0p1": self._pvs_row(name="/dev/loop0p1"),
+            "/dev/loop0p2": self._pvs_row(name="/dev/loop0p2"),
+        }
+
+        self.assertEqual(
+            bd._build_lvm_table(lv, [segment], pv_info),
+            "0 16384 striped 2 8192 /dev/loop0p1 2048 /dev/loop0p2 2048",
+        )
+
+    def test_BuildLvmTableSkipsUnsupportedSegtype(self):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        segment = self._lvs_row(segtype="thin")
+
+        with self.assertLogs(
+            "openrelik_worker_common.mount_utils", level="WARNING"
+        ) as cm:
+            self.assertIsNone(
+                bd._build_lvm_table(
+                    segment, [segment], {"/dev/loop0": self._pvs_row()}
+                )
+            )
+        self.assertIn("segment type thin is not supported", cm.output[0])
+
+    def test_BuildLvmTableSkipsMissingPv(self):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        segment = self._lvs_row(pe_ranges="/dev/loop9:0-1")
+
+        self.assertIsNone(
+            bd._build_lvm_table(segment, [segment], {"/dev/loop0": self._pvs_row()})
+        )
+
+    def test_BuildLvmTableSkipsNonContiguous(self):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        lv = self._lvs_row(lv_size=12582912)
+        segments = [
+            self._lvs_row(seg_start=0, seg_size=4194304, pe_ranges="/dev/loop0:0-0"),
+            self._lvs_row(
+                seg_start=8388608, seg_size=4194304, pe_ranges="/dev/loop0:2-2"
+            ),
+        ]
+
+        self.assertIsNone(
+            bd._build_lvm_table(lv, segments, {"/dev/loop0": self._pvs_row()})
+        )
+
+    def test_BuildLvmTableSkipsExtentMismatch(self):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        segment = self._lvs_row(
+            seg_size=4194304, pe_ranges="/dev/loop0:0-1"
+        )
+
+        self.assertIsNone(
+            bd._build_lvm_table(
+                segment, [segment], {"/dev/loop0": self._pvs_row()}
+            )
+        )
+
+    def test_BuildLvmTableSkipsShortCoverage(self):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        lv = self._lvs_row(lv_size=12582912)
+        segment = self._lvs_row()
+
+        self.assertIsNone(
+            bd._build_lvm_table(lv, [segment], {"/dev/loop0": self._pvs_row()})
+        )
+
+    @patch.object(mount_utils.BlockDevice, "_get_dm_fstype")
+    @patch.object(mount_utils.BlockDevice, "_wait_for_dm_device")
+    @patch.object(mount_utils.BlockDevice, "_create_dm_device")
+    @patch.object(mount_utils.BlockDevice, "_build_lvm_table")
+    @patch.object(mount_utils.BlockDevice, "_lvm_report")
+    @patch.object(mount_utils.BlockDevice, "_required_lvm_tools_available")
+    def test_GetLvmMountTargets(
+        self,
+        mock_lvm_tools,
+        mock_report,
+        mock_build_table,
+        mock_create_dm,
+        mock_wait_for_dm,
+        mock_get_dm_fstype,
+    ):
+        mock_report.side_effect = [[self._pvs_row()], [self._lvs_row()]]
+        mock_build_table.return_value = "0 16384 linear /dev/loop0 2048"
+        mock_get_dm_fstype.return_value = "ext4"
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        targets = bd._get_lvm_mount_targets(["/dev/loop0"])
+
+        self.assertEqual(len(targets), 1)
+        self.assertTrue(targets[0].startswith("/dev/mapper/openrelik-"))
+        mock_create_dm.assert_called_once_with(
+            targets[0].rsplit("/", 1)[-1],
+            "0 16384 linear /dev/loop0 2048",
+        )
+        mock_wait_for_dm.assert_called_once_with(targets[0], 8388608)
+        mock_lvm_tools.assert_called_once_with()
+
+    @patch.object(mount_utils.BlockDevice, "_remove_dm_device")
+    @patch.object(mount_utils.BlockDevice, "_get_dm_fstype")
+    @patch.object(mount_utils.BlockDevice, "_wait_for_dm_device")
+    @patch.object(mount_utils.BlockDevice, "_create_dm_device")
+    @patch.object(mount_utils.BlockDevice, "_build_lvm_table")
+    @patch.object(mount_utils.BlockDevice, "_lvm_report")
+    @patch.object(mount_utils.BlockDevice, "_required_lvm_tools_available")
+    def test_GetLvmMountTargetsIgnoresUnformattedLogicalVolume(
+        self,
+        mock_lvm_tools,
+        mock_report,
+        mock_build_table,
+        mock_create_dm,
+        mock_wait_for_dm,
+        mock_get_dm_fstype,
+        mock_remove_dm,
+    ):
+        mock_report.side_effect = [
+            [self._pvs_row()],
+            [
+                self._lvs_row(name="openrelik-lv1", lv_uuid="lv-uuid-1"),
+                self._lvs_row(name="openrelik-lv2", lv_uuid="lv-uuid-2"),
+            ],
+        ]
+        mock_build_table.return_value = "0 16384 linear /dev/loop0 2048"
+
+        def fstype(path):
+            if path.endswith("-1"):
+                raise mount_utils.NoFilesystemError("No filesystem found")
+            return "ext4"
+
+        mock_get_dm_fstype.side_effect = fstype
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        with self.assertLogs(
+            "openrelik_worker_common.mount_utils", level="WARNING"
+        ) as cm:
+            targets = bd._get_lvm_mount_targets(["/dev/loop0"])
+
+        self.assertEqual(len(targets), 1)
+        self.assertTrue(targets[0].endswith("-2"))
+        mock_remove_dm.assert_called_once()
+        self.assertTrue(mock_remove_dm.call_args.args[0].endswith("-1"))
+        self.assertIn("No filesystem found", cm.output[0])
+
+    @patch.object(mount_utils.BlockDevice, "_remove_dm_devices")
+    @patch.object(mount_utils.BlockDevice, "_get_dm_fstype")
+    @patch.object(mount_utils.BlockDevice, "_wait_for_dm_device")
+    @patch.object(mount_utils.BlockDevice, "_create_dm_device")
+    @patch.object(mount_utils.BlockDevice, "_build_lvm_table")
+    @patch.object(mount_utils.BlockDevice, "_lvm_report")
+    @patch.object(mount_utils.BlockDevice, "_required_lvm_tools_available")
+    def test_GetLvmMountTargetsPropagatesUnexpectedErrors(
+        self,
+        mock_lvm_tools,
+        mock_report,
+        mock_build_table,
+        mock_create_dm,
+        mock_wait_for_dm,
+        mock_get_dm_fstype,
+        mock_remove_dm_devices,
+    ):
+        mock_report.side_effect = [[self._pvs_row()], [self._lvs_row()]]
+        mock_build_table.return_value = "0 16384 linear /dev/loop0 2048"
+        mock_get_dm_fstype.side_effect = RuntimeError("blkid pointer failure")
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        with self.assertRaises(RuntimeError) as e:
+            bd._get_lvm_mount_targets(["/dev/loop0"])
+        self.assertEqual(str(e.exception), "blkid pointer failure")
+        mock_remove_dm_devices.assert_called_once_with()
+
+    @patch.object(mount_utils.BlockDevice, "_remove_dm_device")
+    @patch.object(mount_utils.BlockDevice, "_get_dm_fstype")
+    @patch.object(mount_utils.BlockDevice, "_wait_for_dm_device")
+    @patch.object(mount_utils.BlockDevice, "_create_dm_device")
+    @patch.object(mount_utils.BlockDevice, "_build_lvm_table")
+    @patch.object(mount_utils.BlockDevice, "_lvm_report")
+    @patch.object(mount_utils.BlockDevice, "_required_lvm_tools_available")
+    def test_GetLvmMountTargetsSkipsUnsupportedFilesystem(
+        self,
+        mock_lvm_tools,
+        mock_report,
+        mock_build_table,
+        mock_create_dm,
+        mock_wait_for_dm,
+        mock_get_dm_fstype,
+        mock_remove_dm,
+    ):
+        mock_report.side_effect = [[self._pvs_row()], [self._lvs_row()]]
+        mock_build_table.return_value = "0 16384 linear /dev/loop0 2048"
+        mock_get_dm_fstype.return_value = "swap"
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        with self.assertLogs(
+            "openrelik_worker_common.mount_utils", level="WARNING"
+        ) as cm:
+            self.assertEqual(bd._get_lvm_mount_targets(["/dev/loop0"]), [])
+
+        mock_remove_dm.assert_called_once()
+        self.assertIn("not supported", cm.output[0])
+
+    @patch.object(mount_utils.BlockDevice, "_lvm_report")
+    @patch.object(mount_utils.BlockDevice, "_required_lvm_tools_available")
+    def test_GetLvmMountTargetsNoMetadata(self, mock_lvm_tools, mock_report):
+        mock_report.return_value = []
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        self.assertEqual(bd._get_lvm_mount_targets(["/dev/loop0"]), [])
+
+    def test_NewDmName(self):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        first = bd._new_dm_name()
+        second = bd._new_dm_name()
+
+        self.assertTrue(first.startswith("openrelik-"))
+        self.assertNotEqual(first, second)
+        self.assertTrue(second.endswith("-2"))
+
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_WaitForDmDeviceReady(self, mock_subprocess):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="8388608\n", stderr="", returncode=0
+        )
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        bd._wait_for_dm_device("/dev/mapper/openrelik-test-1", 8388608)
+
+        mock_subprocess.assert_called_once_with(
+            ["sudo", "blockdev", "--getsize64", "/dev/mapper/openrelik-test-1"],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+
+    @patch("openrelik_worker_common.mount_utils.time.sleep")
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_WaitForDmDeviceRetries(self, mock_subprocess, mock_sleep):
+        mock_subprocess.side_effect = [
+            subprocess.CompletedProcess(
+                args=[], stdout="0\n", stderr="", returncode=0
+            ),
+            subprocess.CompletedProcess(
+                args=[], stdout="8388608\n", stderr="", returncode=0
+            ),
+        ]
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        bd._wait_for_dm_device("/dev/mapper/openrelik-test-1", 8388608)
+
+        mock_sleep.assert_called_once_with(bd.DM_READY_POLL_SECONDS)
+
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_WaitForDmDeviceTimeout(self, mock_subprocess):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="0\n", stderr="", returncode=0
+        )
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        bd.DM_READY_TIMEOUT_SECONDS = 0
+
+        with self.assertRaises(RuntimeError) as e:
+            bd._wait_for_dm_device("/dev/mapper/openrelik-test-1", 8388608)
+        self.assertIn("did not become ready", str(e.exception))
+
+    @patch("openrelik_worker_common.mount_utils.time.sleep")
+    @patch.object(mount_utils.BlockDevice, "_get_fstype")
+    def test_GetDmFstypeRetries(self, mock_get_fstype, mock_sleep):
+        mock_get_fstype.side_effect = [
+            mount_utils.NoFilesystemError("No filesystem found"),
+            "ext4",
+        ]
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        self.assertEqual(
+            bd._get_dm_fstype("/dev/mapper/openrelik-test-1"), "ext4"
+        )
+        mock_sleep.assert_called_once_with(bd.DM_FSTYPE_RETRY_SECONDS)
+
+    @patch("openrelik_worker_common.mount_utils.time.sleep")
+    @patch.object(mount_utils.BlockDevice, "_get_fstype")
+    def test_GetDmFstypeRetriesRuntimeError(self, mock_get_fstype, mock_sleep):
+        mock_get_fstype.side_effect = [
+            RuntimeError("blkid failed"),
+            "ext4",
+        ]
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        self.assertEqual(
+            bd._get_dm_fstype("/dev/mapper/openrelik-test-1"), "ext4"
+        )
+        mock_sleep.assert_called_once_with(bd.DM_FSTYPE_RETRY_SECONDS)
+
+    @patch("openrelik_worker_common.mount_utils.time.sleep")
+    @patch.object(mount_utils.BlockDevice, "_get_fstype")
+    def test_GetDmFstypeRaisesAfterAttempts(self, mock_get_fstype, mock_sleep):
+        mock_get_fstype.side_effect = mount_utils.NoFilesystemError(
+            "No filesystem found"
+        )
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        with self.assertRaises(mount_utils.NoFilesystemError):
+            bd._get_dm_fstype("/dev/mapper/openrelik-test-1")
+        self.assertEqual(mock_get_fstype.call_count, bd.DM_FSTYPE_ATTEMPTS)
+
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_CreateDmDevice(self, mock_subprocess):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="", returncode=0
+        )
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        bd._create_dm_device("openrelik-test-1", "0 16384 linear /dev/loop0 2048")
+
+        self.assertEqual(bd.dm_devices, ["openrelik-test-1"])
+        mock_subprocess.assert_called_once_with(
+            [
+                "sudo",
+                "dmsetup",
+                "create",
+                "--readonly",
+                "--addnodeoncreate",
+                "openrelik-test-1",
+                "--table",
+                "0 16384 linear /dev/loop0 2048",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_CreateDmDeviceError(self, mock_subprocess):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="device busy", returncode=1
+        )
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        with self.assertRaises(RuntimeError) as e:
+            bd._create_dm_device(
+                "openrelik-test-1", "0 16384 linear /dev/loop0 2048"
+            )
+        self.assertIn("Error creating device-mapper device", str(e.exception))
+        self.assertEqual(bd.dm_devices, [])
+
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_RemoveDmDevices(self, mock_subprocess):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="", returncode=0
+        )
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        bd.dm_devices = ["openrelik-test-1", "openrelik-test-2"]
+
+        bd._remove_dm_devices()
+
+        self.assertEqual(bd.dm_devices, [])
+        removed = [call.args[0][-1] for call in mock_subprocess.call_args_list]
+        self.assertEqual(removed, ["openrelik-test-2", "openrelik-test-1"])
+
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_RemoveDmDevicesError(self, mock_subprocess):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="device busy", returncode=1
+        )
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        bd.dm_devices = ["openrelik-test-1"]
+
+        with self.assertRaises(RuntimeError) as e:
+            bd._remove_dm_devices()
+        self.assertIn(
+            "Error removing device-mapper device openrelik-test-1",
+            str(e.exception),
+        )
+        self.assertEqual(bd.dm_devices, ["openrelik-test-1"])
+
+    @patch.object(mount_utils.BlockDevice, "_is_lvm2_member")
+    def test_GetLvmDevicesWholeDisk(self, mock_is_lvm2_member):
+        mock_is_lvm2_member.return_value = True
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+        bd.blkdevice = "/dev/loop0"
+        bd.blkdeviceinfo = {"blockdevices": [{"name": "loop0"}]}
+
+        self.assertEqual(bd._get_lvm_devices(), ["/dev/loop0"])
+        mock_is_lvm2_member.assert_called_once_with("/dev/loop0")
+
+    @patch.object(mount_utils.BlockDevice, "_is_lvm2_member")
+    def test_GetLvmDevicesPartitions(self, mock_is_lvm2_member):
+        mock_is_lvm2_member.side_effect = [True, False]
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img", min_partition_size=1)
+        bd.blkdevice = "/dev/loop0"
+        bd.blkdeviceinfo = {
+            "blockdevices": [
+                {
+                    "name": "loop0",
+                    "children": [
+                        {"name": "loop0p1", "size": 1024},
+                        {"name": "loop0p2", "size": 1024},
+                    ],
+                }
+            ]
+        }
+
+        self.assertEqual(bd._get_lvm_devices(), ["/dev/loop0p1"])
+
+    @patch.object(mount_utils.BlockDevice, "_is_important_partition")
+    @patch.object(mount_utils.BlockDevice, "_is_lvm2_member")
+    def test_ParsePartitionsSkipsLvmProbeForSmallPartitions(
+        self, mock_lvm2_member, mock_important
+    ):
+        mock_lvm2_member.return_value = False
+        mock_important.return_value = False
+        bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
+        bd.blkdevice = "/dev/loop0"
+        bd.blkdeviceinfo = {
+            "blockdevices": [
+                {
+                    "name": "loop0",
+                    "children": [
+                        {"name": "loop0p1", "size": 1048576},
+                        {"name": "loop0p2", "size": bd.min_partition_size},
+                    ],
+                }
+            ]
+        }
+
+        self.assertEqual(bd._parse_partitions(), [])
+        mock_lvm2_member.assert_called_once_with("/dev/loop0p2")
+        self.assertEqual(mock_important.call_count, 2)
+
+    @patch.object(mount_utils.BlockDevice, "_detach_device")
+    @patch.object(mount_utils.BlockDevice, "_remove_dm_devices")
+    @patch.object(mount_utils.BlockDevice, "_parse_partitions")
+    @patch.object(mount_utils.BlockDevice, "_blkinfo")
+    @patch.object(mount_utils.BlockDevice, "_losetup")
+    @patch.object(mount_utils.BlockDevice, "_required_tools_available")
+    @patch("openrelik_worker_common.mount_utils.pathlib.Path.exists")
+    def test_SetupFailureRemovesDmDevices(
+        self,
+        mock_exists,
+        mock_tools,
+        mock_losetup,
+        mock_blkinfo,
+        mock_parse,
+        mock_remove_dm,
+        mock_detach,
+    ):
+        mock_exists.return_value = True
+        mock_losetup.return_value = "/dev/loop0"
+        mock_blkinfo.return_value = {"blockdevices": []}
+        mock_parse.side_effect = RuntimeError("parse failed")
+        bd = mount_utils.BlockDevice("./test_data/image_lvm_whole_ext4.img")
+
+        with self.assertRaises(RuntimeError) as e:
+            bd.setup()
+
+        self.assertEqual(str(e.exception), "parse failed")
+        mock_remove_dm.assert_called_once_with()
+        mock_detach.assert_called_once_with()
 
     def test_GetMountPath_default(self):
         bd = mount_utils.BlockDevice(
