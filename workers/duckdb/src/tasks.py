@@ -15,6 +15,7 @@
 import os
 
 import duckdb
+from duckdb.sqltypes import DuckDBPyType
 from celery import signals
 from celery.utils.log import get_task_logger
 from openrelik_common import telemetry
@@ -103,6 +104,97 @@ def _output_display_name(display_name: str | None) -> str | None:
     return display_name
 
 
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+_UINT64_MAX = 2**64 - 1
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _find_hugeint_paths(
+    dtype: DuckDBPyType, prefix: tuple[str, ...]
+) -> list[tuple[str, ...]]:
+    """Return field paths for HUGEINT/UHUGEINT columns and nested struct fields."""
+    if dtype.id in ("hugeint", "uhugeint"):
+        return [prefix]
+    if dtype.id == "struct":
+        paths = []
+        for field_name, field_type in dtype.children:
+            paths.extend(_find_hugeint_paths(field_type, (*prefix, field_name)))
+        return paths
+    return []
+
+
+def _narrow_hugeint_type(min_val: int | None, max_val: int | None) -> str:
+    """Pick the narrowest exact Parquet-supported SQL type for a HUGEINT range."""
+    if min_val is None or max_val is None:
+        return "BIGINT"
+    if _INT64_MIN <= min_val and max_val <= _INT64_MAX:
+        return "BIGINT"
+    if 0 <= min_val and max_val <= _UINT64_MAX:
+        return "UBIGINT"
+    return "DECIMAL(38, 0)"
+
+
+def _rewrite_type(
+    dtype: DuckDBPyType,
+    prefix: tuple[str, ...],
+    replacements: dict[tuple[str, ...], str],
+) -> str:
+    """Build a DuckDB SQL type string with narrowed HUGEINT leaves substituted."""
+    if prefix in replacements:
+        return replacements[prefix]
+    if dtype.id == "struct":
+        fields = ", ".join(
+            f"{_quote_ident(field_name)} {_rewrite_type(field_type, (*prefix, field_name), replacements)}"
+            for field_name, field_type in dtype.children
+        )
+        return f"STRUCT({fields})"
+    return str(dtype)
+
+
+def _narrow_hugeint_columns(
+    relation: duckdb.DuckDBPyRelation,
+) -> duckdb.DuckDBPyRelation:
+    """Narrow HUGEINT/UHUGEINT columns so DuckDB does not write them as Parquet DOUBLE.
+
+    DuckDB's JSON sniffer widens mixed-sign integer columns (such as Plaso timelines
+    with both pre-1970 and post-1970 timestamps) to HUGEINT, which Parquet does not
+    support natively and DuckDB silently casts to lossy Float64.
+    """
+    paths: list[tuple[str, ...]] = []
+    for col_name, col_type in zip(relation.columns, relation.types):
+        paths.extend(_find_hugeint_paths(col_type, (col_name,)))
+    if not paths:
+        return relation
+
+    agg_exprs = []
+    for path in paths:
+        expr = ".".join(_quote_ident(part) for part in path)
+        agg_exprs.append(f"MIN({expr})")
+        agg_exprs.append(f"MAX({expr})")
+
+    bounds = relation.aggregate(", ".join(agg_exprs)).fetchone()
+    replacements = {
+        path: _narrow_hugeint_type(bounds[i * 2], bounds[i * 2 + 1])
+        for i, path in enumerate(paths)
+    }
+
+    cols_with_replacements = {path[0] for path in replacements}
+    select_exprs = []
+    for col_name, col_type in zip(relation.columns, relation.types):
+        quoted = _quote_ident(col_name)
+        if col_name in cols_with_replacements:
+            target_type = _rewrite_type(col_type, (col_name,), replacements)
+            select_exprs.append(f"CAST({quoted} AS {target_type}) AS {quoted}")
+        else:
+            select_exprs.append(quoted)
+
+    return relation.select(", ".join(select_exprs))
+
+
 def _convert_jsonl_to_parquet(
     input_path: str,
     output_path: str,
@@ -121,6 +213,7 @@ def _convert_jsonl_to_parquet(
             sample_size=-1,
             ignore_errors=ignore_errors,
         )
+        relation = _narrow_hugeint_columns(relation)
         relation.write_parquet(output_path, compression=compression)
 
 
