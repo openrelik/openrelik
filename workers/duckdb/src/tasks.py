@@ -120,7 +120,7 @@ def _has_unnamed_struct(dtype: DuckDBPyType) -> bool:
             field_name == "" or _has_unnamed_struct(field_type)
             for field_name, field_type in dtype.children
         )
-    if dtype.id in ("list", "array", "map"):
+    if dtype.id in ("list", "map"):
         return any(_has_unnamed_struct(child) for _, child in dtype.children)
     return False
 
