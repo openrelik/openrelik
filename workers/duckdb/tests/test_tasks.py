@@ -536,3 +536,46 @@ def test_jsonl_to_parquet_over_64bit_integers_avoid_float(mock_telemetry, tmp_pa
 def test_narrow_hugeint_type_all_null():
     """All-null HUGEINT bounds narrow to BIGINT."""
     assert tasks._narrow_hugeint_type(None, None) == "BIGINT"
+
+
+def test_convert_jsonl_to_parquet_invalid_compression(tmp_path):
+    """_convert_jsonl_to_parquet rejects unsupported compression codecs directly."""
+    with pytest.raises(ValueError, match="Unsupported Parquet compression 'lzma'"):
+        tasks._convert_jsonl_to_parquet(
+            str(tmp_path / "in.jsonl"),
+            str(tmp_path / "out.parquet"),
+            compression="lzma",
+        )
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_empty_json_key_in_struct_does_not_crash(
+    mock_telemetry, tmp_path
+):
+    """Empty-string JSON keys in structs skip narrowing instead of failing SQL binding."""
+    input_file = tmp_path / "empty_key.jsonl"
+    input_file.write_text(
+        '{"timestamp": 1700000000000001, "reg": {"": "default", "ts": 10}, "nested": {"inner": {"": "a"}, "ts": 10}, "items": [{"": "x"}]}\n'
+        '{"timestamp": -11644473600000001, "reg": {"": "default2", "ts": -10}, "nested": {"inner": {"": "b"}, "ts": -10}, "items": [{"": "y"}]}\n',
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "empty_key.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-empty-key",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert col_types["timestamp"] == "BIGINT"
+        rows = conn.execute(
+            "SELECT timestamp FROM read_parquet(?) ORDER BY timestamp",
+            [out_path],
+        ).fetchall()
+        assert rows == [(-11644473600000001,), (1700000000000001,)]

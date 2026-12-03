@@ -113,6 +113,18 @@ def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def _has_unnamed_struct(dtype: DuckDBPyType) -> bool:
+    """Return True if dtype is or contains a struct with an empty field name."""
+    if dtype.id == "struct":
+        return any(
+            field_name == "" or _has_unnamed_struct(field_type)
+            for field_name, field_type in dtype.children
+        )
+    if dtype.id in ("list", "array", "map"):
+        return any(_has_unnamed_struct(child) for _, child in dtype.children)
+    return False
+
+
 def _find_hugeint_paths(
     dtype: DuckDBPyType, prefix: tuple[str, ...]
 ) -> list[tuple[str, ...]]:
@@ -155,20 +167,25 @@ def _rewrite_type(
     return str(dtype)
 
 
-def _narrow_hugeint_columns(
+def _narrow_select_expressions(
+    conn: duckdb.DuckDBPyConnection,
     relation: duckdb.DuckDBPyRelation,
-) -> duckdb.DuckDBPyRelation:
-    """Narrow HUGEINT/UHUGEINT columns so DuckDB does not write them as Parquet DOUBLE.
+) -> list[str] | None:
+    """Return SELECT expressions narrowing HUGEINT/UHUGEINT columns, or None.
 
     DuckDB's JSON sniffer widens mixed-sign integer columns (such as Plaso timelines
     with both pre-1970 and post-1970 timestamps) to HUGEINT, which Parquet does not
-    support natively and DuckDB silently casts to lossy Float64.
+    support natively and DuckDB silently casts to lossy Float64. Uses conn.execute
+    over the existing relation instead of relation.aggregate/select so DuckDB does
+    not trigger redundant full-file schema detection passes.
     """
     paths: list[tuple[str, ...]] = []
     for col_name, col_type in zip(relation.columns, relation.types):
+        if _has_unnamed_struct(col_type):
+            continue
         paths.extend(_find_hugeint_paths(col_type, (col_name,)))
     if not paths:
-        return relation
+        return None
 
     agg_exprs = []
     for path in paths:
@@ -176,7 +193,9 @@ def _narrow_hugeint_columns(
         agg_exprs.append(f"MIN({expr})")
         agg_exprs.append(f"MAX({expr})")
 
-    bounds = relation.aggregate(", ".join(agg_exprs)).fetchone()
+    bounds = conn.execute(
+        f"SELECT {', '.join(agg_exprs)} FROM relation AS _src"
+    ).fetchone()
     replacements = {
         path: _narrow_hugeint_type(bounds[i * 2], bounds[i * 2 + 1])
         for i, path in enumerate(paths)
@@ -192,7 +211,7 @@ def _narrow_hugeint_columns(
         else:
             select_exprs.append(quoted)
 
-    return relation.select(", ".join(select_exprs))
+    return select_exprs
 
 
 def _convert_jsonl_to_parquet(
@@ -206,6 +225,11 @@ def _convert_jsonl_to_parquet(
     Uses sample_size=-1 so late-appearing fields across the file are preserved
     in the inferred Parquet schema rather than dropped after the default sample.
     """
+    if compression not in VALID_COMPRESSIONS:
+        raise ValueError(
+            f"Unsupported Parquet compression '{compression}'. "
+            f"Expected one of: {', '.join(VALID_COMPRESSIONS)}."
+        )
     with duckdb.connect() as conn:
         relation = conn.read_json(
             input_path,
@@ -213,8 +237,15 @@ def _convert_jsonl_to_parquet(
             sample_size=-1,
             ignore_errors=ignore_errors,
         )
-        relation = _narrow_hugeint_columns(relation)
-        relation.write_parquet(output_path, compression=compression)
+        select_exprs = _narrow_select_expressions(conn, relation)
+        if select_exprs is None:
+            relation.write_parquet(output_path, compression=compression)
+        else:
+            conn.execute(
+                f"COPY (SELECT {', '.join(select_exprs)} FROM relation AS _src) "
+                f"TO ? (FORMAT PARQUET, COMPRESSION {compression})",
+                [output_path],
+            )
 
 
 @celery.task(bind=True, name=TASK_NAME, metadata=TASK_METADATA)
