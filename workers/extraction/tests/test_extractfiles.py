@@ -142,13 +142,18 @@ def test_extract_full_file_path_task_mount_failure(mock_celery_task, mock_depend
 
     mock_dependencies["create_task_result"].return_value = "result"
 
-    extractfiles.extract_full_file_path_task.__class__.run(
+    result = extractfiles.extract_full_file_path_task.__class__.run(
         mock_celery_task, task_config={"file_paths": "/path/to/file"}, workflow_id="wf1"
     )
 
+    assert result == "result"
     mock_bd_instance.mount.assert_called_once()
     mock_dependencies["create_output_file"].assert_not_called()
     mock_bd_instance.umount.assert_called_once()
+    task_report = mock_dependencies["create_task_result"].call_args.kwargs["task_report"]
+    assert task_report["summary"] == "1 file(s) could not be extracted."
+    assert "/path/to/file" in task_report["content"]
+    assert "no mountpoints found" in task_report["content"]
 
 
 def test_extract_full_file_path_task_file_not_found(
@@ -166,16 +171,21 @@ def test_extract_full_file_path_task_file_not_found(
 
     mock_dependencies["create_task_result"].return_value = "result"
 
-    extractfiles.extract_full_file_path_task.__class__.run(
+    result = extractfiles.extract_full_file_path_task.__class__.run(
         mock_celery_task, task_config={"file_paths": "/path/to/file"}, workflow_id="wf1"
     )
 
+    assert result == "result"
     mock_dependencies["create_output_file"].assert_not_called()
     mock_bd_instance.umount.assert_called_once()
+    task_report = mock_dependencies["create_task_result"].call_args.kwargs["task_report"]
+    assert task_report["summary"] == "1 file(s) could not be extracted."
+    assert "/path/to/file" in task_report["content"]
+    assert "not found" in task_report["content"]
 
 
 def test_extract_full_file_path_task_copy_failure(mock_celery_task, mock_dependencies):
-    """Test task when shutil.copy fails."""
+    """A copy failure with no successful output must fail the task."""
     mock_dependencies["get_input_files"].return_value = [
         {"id": "file1", "path": "/path/to/image.raw"}
     ]
@@ -193,19 +203,67 @@ def test_extract_full_file_path_task_copy_failure(mock_celery_task, mock_depende
 
     mock_dependencies["create_task_result"].return_value = "result"
 
-    extractfiles.extract_full_file_path_task.__class__.run(
-        mock_celery_task, task_config={"file_paths": "/path/to/file"}, workflow_id="wf1"
+    result = extractfiles.extract_full_file_path_task.__class__.run(
+        mock_celery_task,
+        task_config={"file_paths": "/path/to/file"},
+        workflow_id="wf1",
     )
 
+    assert result == "result"
     mock_dependencies["shutil_copy"].assert_called_once()
-    # It should catch the exception and continue (log error)
+    mock_bd_instance.umount.assert_called_once()
+    task_report = mock_dependencies["create_task_result"].call_args.kwargs["task_report"]
+    assert task_report["summary"] == "1 file(s) could not be extracted."
+    assert "/path/to/file" in task_report["content"]
+    assert "copy failed" in task_report["content"]
+
+
+def test_extract_full_file_path_task_copy_failure_partial_success(
+    mock_celery_task, mock_dependencies
+):
+    """A failed copy does not fail the task when another file was extracted."""
+    mock_dependencies["get_input_files"].return_value = [
+        {"id": "file1", "path": "/path/to/image.raw"}
+    ]
+
+    mock_bd_instance = mock_dependencies["block_device"].return_value
+    mock_bd_instance.mount.return_value = ["/mnt/partition1"]
+
+    mock_dependencies["exists"].return_value = True
+    mock_dependencies["isfile"].return_value = True
+
+    mock_output_file = Mock()
+    mock_output_file.path = "/tmp/output/extracted_file"
+    mock_output_file.to_dict.return_value = {"id": "out1", "display_name": "file.txt"}
+    mock_dependencies["create_output_file"].return_value = mock_output_file
+
+    mock_dependencies["shutil_copy"].side_effect = [Exception("Copy failed"), None]
+    mock_dependencies["create_task_result"].return_value = "result"
+
+    result = extractfiles.extract_full_file_path_task.__class__.run(
+        mock_celery_task,
+        task_config={"file_paths": "/first\n/second"},
+        workflow_id="wf1",
+    )
+
+    assert result == "result"
+    assert mock_dependencies["shutil_copy"].call_count == 2
+    mock_dependencies["create_task_result"].assert_called_once()
+    assert (
+        len(mock_dependencies["create_task_result"].call_args.kwargs["output_files"])
+        == 1
+    )
+    task_report = mock_dependencies["create_task_result"].call_args.kwargs["task_report"]
+    assert task_report["summary"] == "1 file(s) could not be extracted."
+    assert "/first" in task_report["content"]
+    assert "copy failed" in task_report["content"]
     mock_bd_instance.umount.assert_called_once()
 
 
 def test_extract_full_file_path_task_setup_exception(
     mock_celery_task, mock_dependencies
 ):
-    """Test task when BlockDevice.setup raises an exception."""
+    """A setup failure must fail the task, not return success."""
     mock_dependencies["get_input_files"].return_value = [
         {"id": "file1", "path": "/path/to/image.raw"}
     ]
@@ -213,14 +271,36 @@ def test_extract_full_file_path_task_setup_exception(
     mock_bd_instance = mock_dependencies["block_device"].return_value
     mock_bd_instance.setup.side_effect = Exception("Setup failed")
 
-    mock_dependencies["create_task_result"].return_value = "result"
-
-    extractfiles.extract_full_file_path_task.__class__.run(
-        mock_celery_task, task_config={"file_paths": "/path/to/file"}, workflow_id="wf1"
-    )
+    with pytest.raises(Exception, match="Setup failed"):
+        extractfiles.extract_full_file_path_task.__class__.run(
+            mock_celery_task,
+            task_config={"file_paths": "/path/to/file"},
+            workflow_id="wf1",
+        )
 
     mock_bd_instance.setup.assert_called_once()
-    # Should catch exception and call umount in finally block
+    mock_bd_instance.umount.assert_called_once()
+
+
+def test_extract_full_file_path_task_mount_exception(
+    mock_celery_task, mock_dependencies
+):
+    """A mount failure must fail the task, not return success."""
+    mock_dependencies["get_input_files"].return_value = [
+        {"id": "file1", "path": "/path/to/image.raw"}
+    ]
+
+    mock_bd_instance = mock_dependencies["block_device"].return_value
+    mock_bd_instance.mount.side_effect = Exception("Mount failed")
+
+    with pytest.raises(Exception, match="Mount failed"):
+        extractfiles.extract_full_file_path_task.__class__.run(
+            mock_celery_task,
+            task_config={"file_paths": "/path/to/file"},
+            workflow_id="wf1",
+        )
+
+    mock_bd_instance.mount.assert_called_once()
     mock_bd_instance.umount.assert_called_once()
 
 
