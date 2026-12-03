@@ -555,8 +555,8 @@ def test_jsonl_to_parquet_empty_json_key_in_struct_does_not_crash(
     """Empty-string JSON keys in structs skip narrowing instead of failing SQL binding."""
     input_file = tmp_path / "empty_key.jsonl"
     input_file.write_text(
-        '{"timestamp": 1700000000000001, "reg": {"": "default", "ts": 10}, "nested": {"inner": {"": "a"}, "ts": 10}, "items": [{"": "x"}]}\n'
-        '{"timestamp": -11644473600000001, "reg": {"": "default2", "ts": -10}, "nested": {"inner": {"": "b"}, "ts": -10}, "items": [{"": "y"}]}\n',
+        '{"timestamp": 1700000000000001, "reg": {"": "default", "ts": 10}, "nested": {"inner": {"": "a"}, "ts": 10}, "with_list": {"items": [{"": "x"}], "ts": 10}}\n'
+        '{"timestamp": -11644473600000001, "reg": {"": "default2", "ts": -10}, "nested": {"inner": {"": "b"}, "ts": -10}, "with_list": {"items": [{"": "y"}], "ts": -10}}\n',
         encoding="utf-8",
     )
     output_dir = tmp_path / "out"
@@ -579,3 +579,40 @@ def test_jsonl_to_parquet_empty_json_key_in_struct_does_not_crash(
             [out_path],
         ).fetchall()
         assert rows == [(-11644473600000001,), (1700000000000001,)]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_src_struct_does_not_collide_with_sql_alias(
+    mock_telemetry, tmp_path
+):
+    """A struct column named _src with a field matching a top-level column narrows cleanly."""
+    input_file = tmp_path / "alias_collision.jsonl"
+    input_file.write_text(
+        '{"ts": "not-an-int", "_src": {"ts": 1700000000000001}}\n'
+        '{"ts": "still-a-str", "_src": {"ts": -11644473600000001}}\n',
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "alias_collision.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-alias",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert col_types["ts"] == "VARCHAR"
+        assert col_types["_src"] == "STRUCT(ts BIGINT)"
+        rows = conn.execute(
+            'SELECT ts, "_src" FROM read_parquet(?) ORDER BY ts',
+            [out_path],
+        ).fetchall()
+        assert rows == [
+            ("not-an-int", {"ts": 1700000000000001}),
+            ("still-a-str", {"ts": -11644473600000001}),
+        ]

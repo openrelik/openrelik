@@ -189,7 +189,7 @@ def _narrow_select_expressions(
 
     agg_exprs = []
     for path in paths:
-        expr = ".".join(_quote_ident(part) for part in path)
+        expr = "_src." + ".".join(_quote_ident(part) for part in path)
         agg_exprs.append(f"MIN({expr})")
         agg_exprs.append(f"MAX({expr})")
 
@@ -207,9 +207,9 @@ def _narrow_select_expressions(
         quoted = _quote_ident(col_name)
         if col_name in cols_with_replacements:
             target_type = _rewrite_type(col_type, (col_name,), replacements)
-            select_exprs.append(f"CAST({quoted} AS {target_type}) AS {quoted}")
+            select_exprs.append(f"CAST(_src.{quoted} AS {target_type}) AS {quoted}")
         else:
-            select_exprs.append(quoted)
+            select_exprs.append(f"_src.{quoted}")
 
     return select_exprs
 
