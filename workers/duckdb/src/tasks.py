@@ -223,7 +223,9 @@ def _convert_jsonl_to_parquet(
     """Convert a newline-delimited JSON file to Parquet using DuckDB.
 
     Uses sample_size=-1 so late-appearing fields across the file are preserved
-    in the inferred Parquet schema rather than dropped after the default sample.
+    in the inferred Parquet schema rather than dropped after the default sample,
+    and map_inference_threshold=-1 so sparse or wide (>200 key) JSONL files stay
+    columnar instead of collapsing into a single json MAP column.
     """
     if compression not in VALID_COMPRESSIONS:
         raise ValueError(
@@ -235,6 +237,7 @@ def _convert_jsonl_to_parquet(
             input_path,
             format="newline_delimited",
             sample_size=-1,
+            map_inference_threshold=-1,
             ignore_errors=ignore_errors,
         )
         select_exprs = _narrow_select_expressions(conn, relation)
