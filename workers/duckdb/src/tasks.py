@@ -150,62 +150,109 @@ def _narrow_hugeint_type(min_val: int | None, max_val: int | None) -> str:
     return "DECIMAL(38, 0)"
 
 
+def _is_json_type(dtype: DuckDBPyType) -> bool:
+    """Return True if dtype is DuckDB's JSON logical type."""
+    return str(dtype) == "JSON"
+
+
+def _has_json_type(dtype: DuckDBPyType) -> bool:
+    """Return True if dtype is or contains DuckDB's JSON logical type."""
+    if _is_json_type(dtype):
+        return True
+    if dtype.id in ("struct", "list", "map"):
+        return any(_has_json_type(child) for _, child in dtype.children)
+    return False
+
+
 def _rewrite_type(
     dtype: DuckDBPyType,
     prefix: tuple[str, ...],
     replacements: dict[tuple[str, ...], str],
 ) -> str:
-    """Build a DuckDB SQL type string with narrowed HUGEINT leaves substituted."""
+    """Build a DuckDB SQL type string with HUGEINT and JSON leaves rewritten."""
     if prefix in replacements:
         return replacements[prefix]
+    if _is_json_type(dtype):
+        return "VARCHAR"
     if dtype.id == "struct":
         fields = ", ".join(
             f"{_quote_ident(field_name)} {_rewrite_type(field_type, (*prefix, field_name), replacements)}"
             for field_name, field_type in dtype.children
         )
         return f"STRUCT({fields})"
+    if dtype.id == "list":
+        ((_, child_type),) = dtype.children
+        return f"{_rewrite_type(child_type, (), {})}[]"
+    if dtype.id == "map":
+        (_, key_type), (_, val_type) = dtype.children
+        return (
+            f"MAP({_rewrite_type(key_type, (), {})}, "
+            f"{_rewrite_type(val_type, (), {})})"
+        )
     return str(dtype)
 
 
-def _narrow_select_expressions(
+def _parquet_select_expressions(
     conn: duckdb.DuckDBPyConnection,
     relation: duckdb.DuckDBPyRelation,
 ) -> list[str] | None:
-    """Return SELECT expressions narrowing HUGEINT/UHUGEINT columns, or None.
+    """Return SELECT expressions for Parquet-safe column types, or None.
 
-    DuckDB's JSON sniffer widens mixed-sign integer columns (such as Plaso timelines
-    with both pre-1970 and post-1970 timestamps) to HUGEINT, which Parquet does not
-    support natively and DuckDB silently casts to lossy Float64. Uses conn.execute
-    over the existing relation instead of relation.aggregate/select so DuckDB does
-    not trigger redundant full-file schema detection passes.
+    Rewrites two DuckDB JSON-sniffer types that break Parquet consumers:
+    - HUGEINT/UHUGEINT (from mixed-sign integers such as pre/post-1970 Plaso
+      timestamps), which Parquet lacks natively and DuckDB silently casts to
+      lossy Float64, narrowed to BIGINT, UBIGINT, or DECIMAL(38, 0).
+    - JSON (from mixed-type or all-null columns), which DuckDB tags with
+      Parquet JsonType() and ClickHouse's Parquet reader rejects on non-object
+      JSON values, cast to VARCHAR (unquoting top-level JSON string scalars).
+
+    Uses conn.execute over the existing relation instead of relation.aggregate/
+    select so DuckDB does not trigger redundant full-file schema detection.
     """
-    paths: list[tuple[str, ...]] = []
+    hugeint_paths: list[tuple[str, ...]] = []
+    json_cols: set[str] = set()
+    unnamed_json_cols: set[str] = set()
     for col_name, col_type in zip(relation.columns, relation.types):
         if _has_unnamed_struct(col_type):
+            if _has_json_type(col_type):
+                unnamed_json_cols.add(col_name)
             continue
-        paths.extend(_find_hugeint_paths(col_type, (col_name,)))
-    if not paths:
+        hugeint_paths.extend(_find_hugeint_paths(col_type, (col_name,)))
+        if _has_json_type(col_type):
+            json_cols.add(col_name)
+
+    if not hugeint_paths and not json_cols and not unnamed_json_cols:
         return None
 
-    agg_exprs = []
-    for path in paths:
-        expr = "_src." + ".".join(_quote_ident(part) for part in path)
-        agg_exprs.append(f"MIN({expr})")
-        agg_exprs.append(f"MAX({expr})")
+    replacements: dict[tuple[str, ...], str] = {}
+    if hugeint_paths:
+        agg_exprs = []
+        for path in hugeint_paths:
+            expr = "_src." + ".".join(_quote_ident(part) for part in path)
+            agg_exprs.append(f"MIN({expr})")
+            agg_exprs.append(f"MAX({expr})")
 
-    bounds = conn.execute(
-        f"SELECT {', '.join(agg_exprs)} FROM relation AS _src"
-    ).fetchone()
-    replacements = {
-        path: _narrow_hugeint_type(bounds[i * 2], bounds[i * 2 + 1])
-        for i, path in enumerate(paths)
-    }
+        bounds = conn.execute(
+            f"SELECT {', '.join(agg_exprs)} FROM relation AS _src"
+        ).fetchone()
+        replacements = {
+            path: _narrow_hugeint_type(bounds[i * 2], bounds[i * 2 + 1])
+            for i, path in enumerate(hugeint_paths)
+        }
 
-    cols_with_replacements = {path[0] for path in replacements}
+    cols_to_rewrite = {path[0] for path in replacements} | json_cols
     select_exprs = []
     for col_name, col_type in zip(relation.columns, relation.types):
         quoted = _quote_ident(col_name)
-        if col_name in cols_with_replacements:
+        if _is_json_type(col_type):
+            select_exprs.append(
+                f"CASE WHEN json_type(_src.{quoted}) = 'VARCHAR' "
+                f"THEN json_extract_string(_src.{quoted}, '$') "
+                f"ELSE CAST(_src.{quoted} AS VARCHAR) END AS {quoted}"
+            )
+        elif col_name in unnamed_json_cols:
+            select_exprs.append(f"CAST(to_json(_src.{quoted}) AS VARCHAR) AS {quoted}")
+        elif col_name in cols_to_rewrite:
             target_type = _rewrite_type(col_type, (col_name,), replacements)
             select_exprs.append(f"CAST(_src.{quoted} AS {target_type}) AS {quoted}")
         else:
@@ -260,7 +307,7 @@ def _convert_jsonl_to_parquet(
                 map_inference_threshold=-1,
                 ignore_errors=ignore_errors,
             )
-        select_exprs = _narrow_select_expressions(conn, relation)
+        select_exprs = _parquet_select_expressions(conn, relation)
         if select_exprs is None:
             relation.write_parquet(output_path, compression=compression)
         else:

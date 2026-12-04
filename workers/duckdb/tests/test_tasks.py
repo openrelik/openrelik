@@ -816,3 +816,209 @@ def test_jsonl_to_parquet_late_sparse_collapse_past_default_sample(
         assert col_types["late_attr_39"] == "VARCHAR"
         count = conn.execute("SELECT count(*) FROM read_parquet(?)", [out_path]).fetchone()[0]
         assert count == 20540
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_mixed_type_and_all_null_json_columns_write_as_varchar(
+    mock_telemetry, tmp_path
+):
+    """Mixed-type and all-null columns write as Parquet UTF8, not JsonType()."""
+    input_file = tmp_path / "mixed_json.jsonl"
+    rows = [
+        {
+            "id": 1,
+            "file_reference": "63999-1",
+            "entries": ["a", "b"],
+            "all_null": None,
+        },
+        {
+            "id": 2,
+            "file_reference": 844424930157310,
+            "entries": 'C:\\Users\\"alice"',
+            "all_null": None,
+        },
+        {
+            "id": 3,
+            "file_reference": "",
+            "entries": True,
+            "all_null": None,
+        },
+        {
+            "id": 4,
+            "file_reference": None,
+            "entries": {"k": "v"},
+            "all_null": None,
+        },
+    ]
+    input_file.write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "mixed_json.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-mixed-json",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        schema = conn.execute(
+            "SELECT name, logical_type, converted_type FROM parquet_schema(?)",
+            [out_path],
+        ).fetchall()
+        assert all(
+            logical != "JsonType()" and converted != "JSON"
+            for _, logical, converted in schema
+        )
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert col_types == {
+            "id": "BIGINT",
+            "file_reference": "VARCHAR",
+            "entries": "VARCHAR",
+            "all_null": "VARCHAR",
+        }
+        result = conn.execute(
+            "SELECT id, file_reference, entries, all_null "
+            "FROM read_parquet(?) ORDER BY id",
+            [out_path],
+        ).fetchall()
+        assert result == [
+            (1, "63999-1", '["a","b"]', None),
+            (2, "844424930157310", 'C:\\Users\\"alice"', None),
+            (3, "", "true", None),
+            (4, None, '{"k":"v"}', None),
+        ]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_nested_json_in_list_struct_and_map_writes_as_varchar(
+    mock_telemetry, tmp_path
+):
+    """Nested JSON leaves in lists, structs (with HUGEINT), and maps write as VARCHAR."""
+    input_file = tmp_path / "nested_json.jsonl"
+    lines = [
+        json.dumps(
+            {
+                "id": 1,
+                "settings": [["1200", 3]],
+                "meta": {"ts": 1700000000000001, "ver": "6.3"},
+                "props": {"k_int": 1, "k_0": "a"},
+            }
+        ),
+        json.dumps(
+            {
+                "id": 2,
+                "settings": [["1400", "enabled"]],
+                "meta": {"ts": -11644473600000001, "ver": 30},
+                "props": {"k_str": "two", "k_1": "b"},
+            }
+        ),
+        *[
+            json.dumps(
+                {
+                    "id": i,
+                    "settings": None,
+                    "meta": None,
+                    "props": {f"k_{i}": i},
+                }
+            )
+            for i in range(3, 42)
+        ],
+    ]
+    input_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "nested_json.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-nested-json",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        schema = conn.execute(
+            "SELECT name, logical_type, converted_type FROM parquet_schema(?)",
+            [out_path],
+        ).fetchall()
+        assert all(
+            logical != "JsonType()" and converted != "JSON"
+            for _, logical, converted in schema
+        )
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert col_types["settings"] == "VARCHAR[][]"
+        assert col_types["meta"] == "STRUCT(ts BIGINT, ver VARCHAR)"
+        assert col_types["props"] == "MAP(VARCHAR, VARCHAR)"
+        rows = conn.execute(
+            "SELECT id, settings, meta, props FROM read_parquet(?) "
+            "WHERE id IN (1, 2) ORDER BY id",
+            [out_path],
+        ).fetchall()
+        assert rows == [
+            (
+                1,
+                [['"1200"', "3"]],
+                {"ts": 1700000000000001, "ver": '"6.3"'},
+                {"k_int": "1", "k_0": '"a"'},
+            ),
+            (
+                2,
+                [['"1400"', '"enabled"']],
+                {"ts": -11644473600000001, "ver": "30"},
+                {"k_str": '"two"', "k_1": '"b"'},
+            ),
+        ]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_unnamed_struct_with_json_leaf_writes_as_varchar(
+    mock_telemetry, tmp_path
+):
+    """Unnamed structs containing JSON leaves serialize to UTF8 JSON strings."""
+    input_file = tmp_path / "unnamed_json.jsonl"
+    rows = [
+        {"id": 1, "reg": {"": "default", "val": 1}, "items": [{"": 10}]},
+        {"id": 2, "reg": {"": "default2", "val": "abc"}, "items": [{"": "ten"}]},
+        {"id": 3, "reg": None, "items": None},
+    ]
+    input_file.write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "unnamed_json.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-unnamed-json",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        schema = conn.execute(
+            "SELECT name, logical_type, converted_type FROM parquet_schema(?)",
+            [out_path],
+        ).fetchall()
+        assert all(
+            logical != "JsonType()" and converted != "JSON"
+            for _, logical, converted in schema
+        )
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert col_types == {"id": "BIGINT", "reg": "VARCHAR", "items": "VARCHAR"}
+        result = conn.execute(
+            "SELECT id, reg, items FROM read_parquet(?) ORDER BY id",
+            [out_path],
+        ).fetchall()
+        assert result == [
+            (1, '{"":"default","val":1}', '[{"":10}]'),
+            (2, '{"":"default2","val":"abc"}', '[{"":"ten"}]'),
+            (3, None, None),
+        ]
