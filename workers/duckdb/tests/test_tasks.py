@@ -616,3 +616,203 @@ def test_jsonl_to_parquet_src_struct_does_not_collide_with_sql_alias(
             ("not-an-int", {"ts": 1700000000000001}),
             ("still-a-str", {"ts": -11644473600000001}),
         ]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_sparse_jsonl_preserves_top_level_columns(
+    mock_telemetry, tmp_path
+):
+    """Sparse JSONL below field_appearance_threshold stays columnar instead of MAP."""
+    input_file = tmp_path / "sparse.jsonl"
+    lines = [
+        json.dumps(
+            {
+                "timestamp": 1700000000000000 + i,
+                "message": f"event {i}",
+                "data_type": f"parser:type_{i}",
+                f"attr_{i}": f"val_{i}",
+            }
+        )
+        for i in range(40)
+    ]
+    input_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "sparse.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-sparse",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert "json" not in col_types
+        assert col_types["timestamp"] == "BIGINT"
+        assert col_types["message"] == "VARCHAR"
+        assert col_types["data_type"] == "VARCHAR"
+        assert col_types["attr_0"] == "VARCHAR"
+        assert col_types["attr_39"] == "VARCHAR"
+        rows = conn.execute(
+            "SELECT timestamp, message, data_type, attr_0, attr_39 "
+            "FROM read_parquet(?) ORDER BY timestamp",
+            [out_path],
+        ).fetchall()
+        assert len(rows) == 40
+        assert rows[0] == (1700000000000000, "event 0", "parser:type_0", "val_0", None)
+        assert rows[-1] == (
+            1700000000000039,
+            "event 39",
+            "parser:type_39",
+            None,
+            "val_39",
+        )
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_wide_jsonl_over_200_keys_preserves_top_level_columns(
+    mock_telemetry, tmp_path
+):
+    """Wide uniform-type JSONL exceeding 200 keys stays columnar instead of MAP."""
+    input_file = tmp_path / "wide.jsonl"
+    row = {
+        "timestamp": "2024-11-14T10:15:02Z",
+        "message": "wide event",
+        "data_type": "plaso:wide",
+        **{f"field_{i}": f"v{i}" for i in range(210)},
+    }
+    input_file.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "wide.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-wide",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert "json" not in col_types
+        assert len(col_types) == 213
+        assert col_types["message"] == "VARCHAR"
+        assert col_types["data_type"] == "VARCHAR"
+        assert col_types["field_0"] == "VARCHAR"
+        assert col_types["field_209"] == "VARCHAR"
+        result = conn.execute(
+            "SELECT message, data_type, field_0, field_209 FROM read_parquet(?)",
+            [out_path],
+        ).fetchone()
+        assert result == ("wide event", "plaso:wide", "v0", "v209")
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_nested_sparse_dict_stays_map_with_case_colliding_keys(
+    mock_telemetry, tmp_path
+):
+    """Normal top-level JSONL keeps sparse nested dicts as MAP, preserving key case."""
+    input_file = tmp_path / "nested_map.jsonl"
+    lines = [
+        json.dumps(
+            {
+                "timestamp": 1700000000000000,
+                "message": "req 0",
+                "headers": {"Host": "example.com", "X-Req-0": "0"},
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp": 1700000000000001,
+                "message": "req 1",
+                "headers": {"host": "other.example", "X-Req-1": "1"},
+            }
+        ),
+        *[
+            json.dumps(
+                {
+                    "timestamp": 1700000000000000 + i,
+                    "message": f"req {i}",
+                    "headers": {f"X-Custom-{i}": str(i)},
+                }
+            )
+            for i in range(2, 40)
+        ],
+    ]
+    input_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "nested_map.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-nested-map",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert col_types["timestamp"] == "BIGINT"
+        assert col_types["message"] == "VARCHAR"
+        assert col_types["headers"] == "MAP(VARCHAR, VARCHAR)"
+        rows = conn.execute(
+            "SELECT timestamp, headers FROM read_parquet(?) "
+            "WHERE timestamp IN (1700000000000000, 1700000000000001) "
+            "ORDER BY timestamp",
+            [out_path],
+        ).fetchall()
+        assert rows == [
+            (1700000000000000, {"Host": "example.com", "X-Req-0": "0"}),
+            (1700000000000001, {"host": "other.example", "X-Req-1": "1"}),
+        ]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_late_sparse_collapse_past_default_sample(
+    mock_telemetry, tmp_path
+):
+    """Files that stay columnar in the first 20,480 rows but collapse later still expand."""
+    input_file = tmp_path / "late_collapse.jsonl"
+    dense_line = '{"timestamp": 1700000000000000, "message": "ok"}\n'
+    sparse_tail = "".join(
+        json.dumps(
+            {
+                "timestamp": 1700000000000001 + i,
+                "message": f"late {i}",
+                f"late_attr_{i}": f"v{i}",
+            }
+        )
+        + "\n"
+        for i in range(40)
+    )
+    input_file.write_text(dense_line * 20500 + sparse_tail, encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[
+                {"path": str(input_file), "display_name": "late_collapse.jsonl"}
+            ],
+            output_path=str(output_dir),
+            workflow_id="wf-late-collapse",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert "json" not in col_types
+        assert col_types["timestamp"] == "BIGINT"
+        assert col_types["message"] == "VARCHAR"
+        assert col_types["late_attr_0"] == "VARCHAR"
+        assert col_types["late_attr_39"] == "VARCHAR"
+        count = conn.execute("SELECT count(*) FROM read_parquet(?)", [out_path]).fetchone()[0]
+        assert count == 20540

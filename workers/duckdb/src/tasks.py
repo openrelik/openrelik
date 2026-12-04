@@ -214,6 +214,11 @@ def _narrow_select_expressions(
     return select_exprs
 
 
+def _is_collapsed_json_map(relation: duckdb.DuckDBPyRelation) -> bool:
+    """Return True when DuckDB collapsed top-level JSON objects into a json MAP."""
+    return relation.columns == ["json"] and relation.types[0].id == "map"
+
+
 def _convert_jsonl_to_parquet(
     input_path: str,
     output_path: str,
@@ -224,6 +229,10 @@ def _convert_jsonl_to_parquet(
 
     Uses sample_size=-1 so late-appearing fields across the file are preserved
     in the inferred Parquet schema rather than dropped after the default sample.
+    Probes DuckDB's default sample first so sparse or wide (>200 key) files that
+    collapse into a single json MAP jump straight to map_inference_threshold=-1
+    without scanning the full file twice, while keeping nested MAP inference on
+    normal files and still retrying if a collapse only appears past the sample.
     """
     if compression not in VALID_COMPRESSIONS:
         raise ValueError(
@@ -234,9 +243,23 @@ def _convert_jsonl_to_parquet(
         relation = conn.read_json(
             input_path,
             format="newline_delimited",
-            sample_size=-1,
             ignore_errors=ignore_errors,
         )
+        if not _is_collapsed_json_map(relation):
+            relation = conn.read_json(
+                input_path,
+                format="newline_delimited",
+                sample_size=-1,
+                ignore_errors=ignore_errors,
+            )
+        if _is_collapsed_json_map(relation):
+            relation = conn.read_json(
+                input_path,
+                format="newline_delimited",
+                sample_size=-1,
+                map_inference_threshold=-1,
+                ignore_errors=ignore_errors,
+            )
         select_exprs = _narrow_select_expressions(conn, relation)
         if select_exprs is None:
             relation.write_parquet(output_path, compression=compression)
