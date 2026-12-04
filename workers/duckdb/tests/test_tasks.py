@@ -974,3 +974,51 @@ def test_jsonl_to_parquet_nested_json_in_list_struct_and_map_writes_as_varchar(
                 {"k_str": '"two"', "k_1": '"b"'},
             ),
         ]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_unnamed_struct_with_json_leaf_writes_as_varchar(
+    mock_telemetry, tmp_path
+):
+    """Unnamed structs containing JSON leaves serialize to UTF8 JSON strings."""
+    input_file = tmp_path / "unnamed_json.jsonl"
+    rows = [
+        {"id": 1, "reg": {"": "default", "val": 1}, "items": [{"": 10}]},
+        {"id": 2, "reg": {"": "default2", "val": "abc"}, "items": [{"": "ten"}]},
+        {"id": 3, "reg": None, "items": None},
+    ]
+    input_file.write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "unnamed_json.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-unnamed-json",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        schema = conn.execute(
+            "SELECT name, logical_type, converted_type FROM parquet_schema(?)",
+            [out_path],
+        ).fetchall()
+        assert all(
+            logical != "JsonType()" and converted != "JSON"
+            for _, logical, converted in schema
+        )
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert col_types == {"id": "BIGINT", "reg": "VARCHAR", "items": "VARCHAR"}
+        result = conn.execute(
+            "SELECT id, reg, items FROM read_parquet(?) ORDER BY id",
+            [out_path],
+        ).fetchall()
+        assert result == [
+            (1, '{"":"default","val":1}', '[{"":10}]'),
+            (2, '{"":"default2","val":"abc"}', '[{"":"ten"}]'),
+            (3, None, None),
+        ]

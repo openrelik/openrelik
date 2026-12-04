@@ -211,14 +211,17 @@ def _parquet_select_expressions(
     """
     hugeint_paths: list[tuple[str, ...]] = []
     json_cols: set[str] = set()
+    unnamed_json_cols: set[str] = set()
     for col_name, col_type in zip(relation.columns, relation.types):
         if _has_unnamed_struct(col_type):
+            if _has_json_type(col_type):
+                unnamed_json_cols.add(col_name)
             continue
         hugeint_paths.extend(_find_hugeint_paths(col_type, (col_name,)))
         if _has_json_type(col_type):
             json_cols.add(col_name)
 
-    if not hugeint_paths and not json_cols:
+    if not hugeint_paths and not json_cols and not unnamed_json_cols:
         return None
 
     replacements: dict[tuple[str, ...], str] = {}
@@ -247,6 +250,8 @@ def _parquet_select_expressions(
                 f"THEN json_extract_string(_src.{quoted}, '$') "
                 f"ELSE CAST(_src.{quoted} AS VARCHAR) END AS {quoted}"
             )
+        elif col_name in unnamed_json_cols:
+            select_exprs.append(f"CAST(to_json(_src.{quoted}) AS VARCHAR) AS {quoted}")
         elif col_name in cols_to_rewrite:
             target_type = _rewrite_type(col_type, (col_name,), replacements)
             select_exprs.append(f"CAST(_src.{quoted} AS {target_type}) AS {quoted}")
