@@ -772,3 +772,47 @@ def test_jsonl_to_parquet_nested_sparse_dict_stays_map_with_case_colliding_keys(
             (1700000000000000, {"Host": "example.com", "X-Req-0": "0"}),
             (1700000000000001, {"host": "other.example", "X-Req-1": "1"}),
         ]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_late_sparse_collapse_past_default_sample(
+    mock_telemetry, tmp_path
+):
+    """Files that stay columnar in the first 20,480 rows but collapse later still expand."""
+    input_file = tmp_path / "late_collapse.jsonl"
+    dense_line = '{"timestamp": 1700000000000000, "message": "ok"}\n'
+    sparse_tail = "".join(
+        json.dumps(
+            {
+                "timestamp": 1700000000000001 + i,
+                "message": f"late {i}",
+                f"late_attr_{i}": f"v{i}",
+            }
+        )
+        + "\n"
+        for i in range(40)
+    )
+    input_file.write_text(dense_line * 20500 + sparse_tail, encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[
+                {"path": str(input_file), "display_name": "late_collapse.jsonl"}
+            ],
+            output_path=str(output_dir),
+            workflow_id="wf-late-collapse",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert "json" not in col_types
+        assert col_types["timestamp"] == "BIGINT"
+        assert col_types["message"] == "VARCHAR"
+        assert col_types["late_attr_0"] == "VARCHAR"
+        assert col_types["late_attr_39"] == "VARCHAR"
+        count = conn.execute("SELECT count(*) FROM read_parquet(?)", [out_path]).fetchone()[0]
+        assert count == 20540
