@@ -710,3 +710,65 @@ def test_jsonl_to_parquet_wide_jsonl_over_200_keys_preserves_top_level_columns(
             [out_path],
         ).fetchone()
         assert result == ("wide event", "plaso:wide", "v0", "v209")
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_nested_sparse_dict_stays_map_with_case_colliding_keys(
+    mock_telemetry, tmp_path
+):
+    """Normal top-level JSONL keeps sparse nested dicts as MAP, preserving key case."""
+    input_file = tmp_path / "nested_map.jsonl"
+    lines = [
+        json.dumps(
+            {
+                "timestamp": 1700000000000000,
+                "message": "req 0",
+                "headers": {"Host": "example.com", "X-Req-0": "0"},
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp": 1700000000000001,
+                "message": "req 1",
+                "headers": {"host": "other.example", "X-Req-1": "1"},
+            }
+        ),
+        *[
+            json.dumps(
+                {
+                    "timestamp": 1700000000000000 + i,
+                    "message": f"req {i}",
+                    "headers": {f"X-Custom-{i}": str(i)},
+                }
+            )
+            for i in range(2, 40)
+        ],
+    ]
+    input_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "nested_map.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-nested-map",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert col_types["timestamp"] == "BIGINT"
+        assert col_types["message"] == "VARCHAR"
+        assert col_types["headers"] == "MAP(VARCHAR, VARCHAR)"
+        rows = conn.execute(
+            "SELECT timestamp, headers FROM read_parquet(?) "
+            "WHERE timestamp IN (1700000000000000, 1700000000000001) "
+            "ORDER BY timestamp",
+            [out_path],
+        ).fetchall()
+        assert rows == [
+            (1700000000000000, {"Host": "example.com", "X-Req-0": "0"}),
+            (1700000000000001, {"host": "other.example", "X-Req-1": "1"}),
+        ]
