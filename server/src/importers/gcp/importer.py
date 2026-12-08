@@ -11,53 +11,77 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from __future__ import annotations
+
+import contextlib
 import json
 import multiprocessing
 import os
 import uuid
 
-from google.cloud import pubsub_v1, storage
-from google.cloud.storage import transfer_manager
-from openrelik_common import logging
+if __name__ != "__mp_main__":
+    # Spawned transfer_manager workers re-run this script as __mp_main__; skip
+    # heavy server/Pub/Sub imports they never use to save worker RAM and startup.
+    from google.cloud import pubsub_v1, storage
+    from google.cloud.storage import transfer_manager
+    from openrelik_common import logging
 
-from datastores.sql import database
-from datastores.sql.crud.folder import get_folder_from_db
-from importers.gcp.file_utils import create_file_record, extract_file_info
-from lib.file_hashes import generate_hashes
+    from datastores.sql import database
+    from datastores.sql.crud.folder import get_folder_from_db
+    from importers.gcp.file_utils import create_file_record, extract_file_info
+    from lib.file_hashes import generate_hashes
+
+    logger = logging.Logger().get_logger(__name__)
 
 PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT")
 SUBSCRIPTION_ID = os.environ.get("GOOGLE_CLOUD_SUBSCRIPTION_ID")
 ROBOT_ACCOUNT_USER_ID = os.environ.get("ROBOT_ACCOUNT_USER_ID")
 DOWNLOAD_MAX_WORKERS = int(os.environ.get("DOWNLOAD_MAX_WORKERS", "8"))
+DOWNLOAD_CHUNK_SIZE = 32 * 1024 * 1024  # 32 MiB
 MAX_CONCURRENT_MESSAGES = int(os.environ.get("MAX_CONCURRENT_MESSAGES", "1"))
+MAX_LEASE_DURATION = int(os.environ.get("MAX_LEASE_DURATION", "21600"))  # 6 hours
 HASH_SIZE_LIMIT = 10485760  # 10MB
-
-# Initialize logger
-logger = logging.Logger().get_logger(__name__)
 
 
 def download_file_from_gcs(
-    storage_client: storage.Client, bucket_name: str, object_name: str, output_path: str
+    storage_client: storage.Client,
+    bucket_name: str,
+    object_name: str,
+    output_path: str,
+    object_size: int | None = None,
 ) -> None:
     """Downloads a file from Google Cloud Storage.
+
+    Uses multi-process chunked downloads for uncompressed objects larger than
+    DOWNLOAD_CHUNK_SIZE, and single-stream download for small or content-encoded
+    objects.
 
     Args:
         storage_client: Google Cloud Storage client.
         bucket_name: Name of the GCS bucket.
         object_name: Name of the object (file) in the bucket.
         output_path: Local path to save the downloaded file.
+        object_size: Optional object size in bytes.
 
     Raises:
         Exception: If any error occurs during the download process.
     """
     bucket = storage_client.bucket(bucket_name)
     blob = bucket.blob(object_name)
-    transfer_manager.download_chunks_concurrently(
-        blob,
-        output_path,
-        worker_type=transfer_manager.PROCESS,
-        max_workers=DOWNLOAD_MAX_WORKERS,
-    )
+    if object_size is not None and object_size <= DOWNLOAD_CHUNK_SIZE:
+        blob.download_to_filename(output_path)
+    else:
+        blob.reload()
+        if blob.content_encoding or (blob.size or 0) <= DOWNLOAD_CHUNK_SIZE:
+            blob.download_to_filename(output_path)
+        else:
+            transfer_manager.download_chunks_concurrently(
+                blob,
+                output_path,
+                chunk_size=DOWNLOAD_CHUNK_SIZE,
+                worker_type=transfer_manager.PROCESS,
+                max_workers=DOWNLOAD_MAX_WORKERS,
+            )
     logger.info(f"Downloaded gs://{bucket_name}/{object_name} to {output_path}")
 
 
@@ -112,19 +136,28 @@ def process_gcs_message(
             logger.error(f"Folder with ID {folder_id} not found in OpenRelik.")
             return
 
-        # Construct the output path
+        # Capture folder ID and release the read transaction before downloading
+        # so the DB connection is not held idle across long transfers.
+        target_folder_id = folder.id
         output_path = os.path.join(folder.path, output_filename)
+        db.rollback()
 
         # Download the file from GCS
         storage_client = storage.Client(project=PROJECT_ID)
         try:
             download_file_from_gcs(
-                storage_client, bucket_name, object_name, output_path
+                storage_client,
+                bucket_name,
+                object_name,
+                output_path,
+                object_size=object_size,
             )
         except (
             Exception
         ) as e:  # We don't know what exceptions the GCS client might raise.
             logger.error(f"Error downloading file from GCS: {e}")
+            with contextlib.suppress(OSError):
+                os.remove(output_path)
             return
 
         # Create file record in the database
@@ -133,7 +166,7 @@ def process_gcs_message(
             filename,
             uuid.UUID(output_filename.split(".")[0]),
             file_extension,
-            folder.id,
+            target_folder_id,
             ROBOT_ACCOUNT_USER_ID,
         )
 
@@ -166,7 +199,10 @@ def main() -> None:
         # Create a Pub/Sub subscriber client
         subscriber = pubsub_v1.SubscriberClient()
         subscription_path = subscriber.subscription_path(PROJECT_ID, SUBSCRIPTION_ID)
-        flow_control = pubsub_v1.types.FlowControl(max_messages=MAX_CONCURRENT_MESSAGES)
+        flow_control = pubsub_v1.types.FlowControl(
+            max_messages=MAX_CONCURRENT_MESSAGES,
+            max_lease_duration=MAX_LEASE_DURATION,
+        )
 
         logger.info(f"Starting to listen for messages on {subscription_path}...")
 
