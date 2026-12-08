@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import multiprocessing
 import os
 import uuid
 
 from google.cloud import pubsub_v1, storage
+from google.cloud.storage import transfer_manager
 from openrelik_common import logging
 
 from datastores.sql import database
@@ -26,6 +28,8 @@ from lib.file_hashes import generate_hashes
 PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT")
 SUBSCRIPTION_ID = os.environ.get("GOOGLE_CLOUD_SUBSCRIPTION_ID")
 ROBOT_ACCOUNT_USER_ID = os.environ.get("ROBOT_ACCOUNT_USER_ID")
+DOWNLOAD_MAX_WORKERS = int(os.environ.get("DOWNLOAD_MAX_WORKERS", "8"))
+MAX_CONCURRENT_MESSAGES = int(os.environ.get("MAX_CONCURRENT_MESSAGES", "1"))
 HASH_SIZE_LIMIT = 10485760  # 10MB
 
 # Initialize logger
@@ -48,7 +52,12 @@ def download_file_from_gcs(
     """
     bucket = storage_client.bucket(bucket_name)
     blob = bucket.blob(object_name)
-    blob.download_to_filename(output_path)
+    transfer_manager.download_chunks_concurrently(
+        blob,
+        output_path,
+        worker_type=transfer_manager.PROCESS,
+        max_workers=DOWNLOAD_MAX_WORKERS,
+    )
     logger.info(f"Downloaded gs://{bucket_name}/{object_name} to {output_path}")
 
 
@@ -70,75 +79,80 @@ def process_gcs_message(
     Raises:
         Exception: If any error occurs during the processing.
     """
-    # Acknowledge the message immediately to prevent reprocessing
-    message.ack()
-
-    # Extract GCS data from the Pub/Sub message
-    data = json.loads(message.data.decode("utf-8"))
-    bucket_name = data["bucket"]
-    object_name = data["name"]
-    object_size = int(data["size"])
-
-    logger.info(f"Processing GCS file: gs://{bucket_name}/{object_name}")
-
-    # Skip processing if the file is in the root bucket or is a directory
-    if "/" not in object_name:
-        logger.info("File is in root bucket, skipping import.")
-        return
-
-    if object_name.endswith("/"):
-        logger.info("GCS directory created, nothing to import.")
-        return
-
-    # Extract file metadata
     try:
-        folder_id, filename, file_extension, output_filename = extract_file_info(
-            object_name
+        # Extract GCS data from the Pub/Sub message
+        data = json.loads(message.data.decode("utf-8"))
+        bucket_name = data["bucket"]
+        object_name = data["name"]
+        object_size = int(data["size"])
+
+        logger.info(f"Processing GCS file: gs://{bucket_name}/{object_name}")
+
+        # Skip processing if the file is in the root bucket or is a directory
+        if "/" not in object_name:
+            logger.info("File is in root bucket, skipping import.")
+            return
+
+        if object_name.endswith("/"):
+            logger.info("GCS directory created, nothing to import.")
+            return
+
+        # Extract file metadata
+        try:
+            folder_id, filename, file_extension, output_filename = extract_file_info(
+                object_name
+            )
+        except ValueError as e:
+            logger.error(f"Error extracting file metadata: {e}")
+            return
+
+        # Get folder information from the database
+        folder = get_folder_from_db(db, folder_id)
+        if not folder:
+            logger.error(f"Folder with ID {folder_id} not found in OpenRelik.")
+            return
+
+        # Construct the output path
+        output_path = os.path.join(folder.path, output_filename)
+
+        # Download the file from GCS
+        storage_client = storage.Client(project=PROJECT_ID)
+        try:
+            download_file_from_gcs(
+                storage_client, bucket_name, object_name, output_path
+            )
+        except (
+            Exception
+        ) as e:  # We don't know what exceptions the GCS client might raise.
+            logger.error(f"Error downloading file from GCS: {e}")
+            return
+
+        # Create file record in the database
+        new_file_db = create_file_record(
+            db,
+            filename,
+            uuid.UUID(output_filename.split(".")[0]),
+            file_extension,
+            folder.id,
+            ROBOT_ACCOUNT_USER_ID,
         )
-    except ValueError as e:
-        logger.error(f"Error extracting file metadata: {e}")
-        return
 
-    # Get folder information from the database
-    folder = get_folder_from_db(db, folder_id)
-    if not folder:
-        logger.error(f"Folder with ID {folder_id} not found in OpenRelik.")
-        return
+        # Generate file hashes (consider moving this to a background job)
+        # Only calculate hashes for files less than 10MB.
+        if object_size < HASH_SIZE_LIMIT:
+            generate_hashes(new_file_db.id)
 
-    # Construct the output path
-    output_path = os.path.join(folder.path, output_filename)
-
-    # Download the file from GCS
-    storage_client = storage.Client(project=PROJECT_ID)
-    try:
-        download_file_from_gcs(storage_client, bucket_name, object_name, output_path)
-    except Exception as e:  # We don't know what exceptions the GCS client might raise.
-        logger.error(f"Error downloading file from GCS: {e}")
-        return
-
-    # Create file record in the database
-    new_file_db = create_file_record(
-        db,
-        filename,
-        uuid.UUID(output_filename.split(".")[0]),
-        file_extension,
-        folder.id,
-        ROBOT_ACCOUNT_USER_ID,
-    )
-
-    # Generate file hashes (consider moving this to a background job)
-    # Only calculate hashes for files less than 10MB.
-    if object_size < HASH_SIZE_LIMIT:
-        generate_hashes(new_file_db.id)
-
-    logger.info(f"Successfully processed gs://{bucket_name}/{object_name}")
+        logger.info(f"Successfully processed gs://{bucket_name}/{object_name}")
+    finally:
+        # Acknowledge after processing so FlowControl holds the lease during download
+        message.ack()
 
 
 def main() -> None:
     """
     Main function to subscribe to Pub/Sub messages and process GCS events.
 
-    This function initializes a Pub/Sub subscriber client, subscribes to the 
+    This function initializes a Pub/Sub subscriber client, subscribes to the
     specified subscription path, and listens for incoming messages.
     Each message is then processed by the process_gcs_message function.
     """
@@ -146,9 +160,13 @@ def main() -> None:
         logger.error("ROBOT_ACCOUNT_USER_ID environment variable is not set.")
         return
     try:
+        # Avoid fork() deadlocks in worker processes spawned alongside gRPC threads
+        multiprocessing.set_start_method("spawn", force=True)
+
         # Create a Pub/Sub subscriber client
         subscriber = pubsub_v1.SubscriberClient()
         subscription_path = subscriber.subscription_path(PROJECT_ID, SUBSCRIPTION_ID)
+        flow_control = pubsub_v1.types.FlowControl(max_messages=MAX_CONCURRENT_MESSAGES)
 
         logger.info(f"Starting to listen for messages on {subscription_path}...")
 
@@ -158,7 +176,9 @@ def main() -> None:
                 process_gcs_message(message, db)
 
         # Subscribe to the subscription path and start listening for messages
-        listener = subscriber.subscribe(subscription_path, callback=callback)
+        listener = subscriber.subscribe(
+            subscription_path, callback=callback, flow_control=flow_control
+        )
         # The result() call will block until the listener is done.
         listener.result()
 

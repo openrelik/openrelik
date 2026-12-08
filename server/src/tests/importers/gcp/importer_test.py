@@ -21,12 +21,16 @@ import pytest
 def importer_lib(mocker):
     mock_pubsub = mocker.MagicMock()
     mock_storage = mocker.MagicMock()
+    mock_transfer_manager = mocker.MagicMock()
+    mock_transfer_manager.PROCESS = "process"
+    mock_storage.transfer_manager = mock_transfer_manager
 
     mocker.patch.dict(
         "sys.modules",
         {
             "google.cloud.pubsub_v1": mock_pubsub,
             "google.cloud.storage": mock_storage,
+            "google.cloud.storage.transfer_manager": mock_transfer_manager,
         },
     )
 
@@ -48,6 +52,9 @@ def importer_lib(mocker):
 
 def test_download_file_from_gcs(importer_lib, mocker):
     download_file_from_gcs, _, _ = importer_lib
+    mock_download_chunks = mocker.patch(
+        "importers.gcp.importer.transfer_manager.download_chunks_concurrently"
+    )
     mock_storage_client = mocker.MagicMock()
     mock_bucket = mock_storage_client.bucket.return_value
     mock_blob = mock_bucket.blob.return_value
@@ -58,7 +65,12 @@ def test_download_file_from_gcs(importer_lib, mocker):
 
     mock_storage_client.bucket.assert_called_once_with("my-bucket")
     mock_bucket.blob.assert_called_once_with("my-object")
-    mock_blob.download_to_filename.assert_called_once_with("/path/to/output")
+    mock_download_chunks.assert_called_once_with(
+        mock_blob,
+        "/path/to/output",
+        worker_type="process",
+        max_workers=8,
+    )
 
 
 def test_process_gcs_message_success(importer_lib, mocker):
@@ -94,7 +106,9 @@ def test_process_gcs_message_success(importer_lib, mocker):
 
     mock_file_db = mocker.MagicMock()
     mock_file_db.id = 123
-    mock_create_file_record.return_value = mock_file_db
+    mock_create_file_record.side_effect = lambda *args, **kwargs: (
+        mock_message.ack.assert_not_called() or mock_file_db
+    )
 
     process_gcs_message(mock_message, mock_db)
 
@@ -197,8 +211,14 @@ def test_main_no_robot_user(importer_lib, mocker):
 
 def test_main_success(importer_lib, mocker):
     _, _, main = importer_lib
+    mock_set_start_method = mocker.patch(
+        "importers.gcp.importer.multiprocessing.set_start_method"
+    )
     mock_subscriber_client = mocker.patch(
         "importers.gcp.importer.pubsub_v1.SubscriberClient"
+    )
+    mock_flow_control = mocker.patch(
+        "importers.gcp.importer.pubsub_v1.types.FlowControl"
     )
     mocker.patch("importers.gcp.importer.ROBOT_ACCOUNT_USER_ID", "1")
 
@@ -208,12 +228,19 @@ def test_main_success(importer_lib, mocker):
 
     main()
 
+    mock_set_start_method.assert_called_once_with("spawn", force=True)
+    mock_flow_control.assert_called_once_with(max_messages=1)
     mock_subscriber.subscribe.assert_called_once()
+    assert (
+        mock_subscriber.subscribe.call_args.kwargs["flow_control"]
+        is mock_flow_control.return_value
+    )
     mock_listener.result.assert_called_once()
 
 
 def test_main_exception(importer_lib, mocker):
     _, _, main = importer_lib
+    mocker.patch("importers.gcp.importer.multiprocessing.set_start_method")
     mock_subscriber_client = mocker.patch(
         "importers.gcp.importer.pubsub_v1.SubscriberClient"
     )
