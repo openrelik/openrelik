@@ -50,43 +50,24 @@ def log_entry(log_file: OutputFile, message: str) -> None:
         logger.info("Original log message: %s", message)
 
 
-def _mount_containerd_container(
+def _run_mount_command(
+    command: list[str],
     container_id: str,
-    container_namespace: str,
-    container_root_dir: str,
+    source_dir: str,
     container_mount_dir: str,
 ) -> str | None:
-    """Mounts specified containerd container and returns the container mount point.
-
-    Args:
-        container_id: ID of the container to be mounted.
-        container_root_dir: Absolute path of container root.
-        container_mount_dir: Path to mount container.
-
-    Returns:
-        Path where container is mounted or None.
-    """
-    containerd_mount_command: list[str] = [
-        CE_BINARY,
-        "--namespace",
-        container_namespace,
-        "--containerd-root",
-        container_root_dir,
-        "mount",
-        container_id,
-        container_mount_dir,
-    ]
+    """Runs a container-explorer mount command and returns container_mount_dir on success."""
     logger.info(
-        "Attempting to mount containerd container %s from %s to %s",
+        "Attempting to mount container %s from %s to %s",
         container_id,
-        container_root_dir,
+        source_dir,
         container_mount_dir,
     )
-    logger.debug("Containerd mount command: %s", " ".join(containerd_mount_command))
+    logger.debug("Container mount command: %s", " ".join(command))
 
     try:
         subprocess.run(
-            containerd_mount_command,
+            command,
             capture_output=True,
             check=True,
             text=True,
@@ -94,7 +75,7 @@ def _mount_containerd_container(
         )
 
         logger.info(
-            "Successfully mounted containerd container %s at %s",
+            "Successfully mounted container %s at %s",
             container_id,
             container_mount_dir,
         )
@@ -105,87 +86,18 @@ def _mount_containerd_container(
         logger.error("Permission denied to execute container-explorer binary.")
     except subprocess.TimeoutExpired:
         logger.error(
-            "Timeout expired while mounting containerd container %s from %s",
+            "Timeout expired while mounting container %s from %s",
             container_id,
-            container_root_dir,
+            source_dir,
         )
     except subprocess.CalledProcessError as e:
+        details = (e.stderr or e.stdout or "").strip()
         logger.error(
-            "Container explorer failed to mount containerd container %s at %s with error %s.",
+            "Container explorer failed to mount container %s from %s (exit %d): %s",
             container_id,
-            container_root_dir,
-            e.stderr,
-        )
-
-    return None
-
-
-def _mount_docker_container(
-    container_id: str,
-    container_namespace: str,
-    container_root_dir: str,
-    container_mount_dir: str,
-) -> str | None:
-    """Mounts specified containerd container and returns the container mount point.
-
-    Args:
-        container_id: ID of the container to be mounted.
-        container_root_dir: Absolute path of container root.
-        container_mount_dir: Path to mount container.
-
-    Returns:
-        Path where container is mounted or None.
-    """
-    docker_mount_command: list[str] = [
-        CE_BINARY,
-        "--namespace",
-        container_namespace,
-        "--docker-managed",
-        "--docker-root",
-        container_root_dir,
-        "mount",
-        container_id,
-        container_mount_dir,
-    ]
-    logger.info(
-        "Attempting to mount Docker container %s from %s to %s",
-        container_id,
-        container_root_dir,
-        container_mount_dir,
-    )
-    logger.debug("Docker mount command: %s", " ".join(docker_mount_command))
-
-    try:
-        subprocess.run(
-            docker_mount_command,
-            capture_output=True,
-            check=True,
-            text=True,
-            timeout=60,
-        )
-
-        logger.info(
-            "Successfully mounted Docker container %s at %s",
-            container_id,
-            container_mount_dir,
-        )
-        return container_mount_dir
-    except FileNotFoundError as e:
-        logger.error("Container explorer binary %s does not exist.", e.filename)
-    except PermissionError:
-        logger.error("Permission denied to execute container-explorer binary.")
-    except subprocess.TimeoutExpired:
-        logger.error(
-            "Timeout expired while mounting Docker container %s from %s",
-            container_id,
-            container_root_dir,
-        )
-    except subprocess.CalledProcessError as e:
-        logger.error(
-            "Container explorer failed to mount Docker container %s at %s with error %s.",
-            container_id,
-            container_root_dir,
-            e.stderr,
+            source_dir,
+            e.returncode,
+            details,
         )
 
     return None
@@ -193,11 +105,10 @@ def _mount_docker_container(
 
 def _mount_container(
     container_id: str,
-    container_namespace: str,
     container_root_dir: str,
     container_mount_dir: str,
 ) -> str | None:
-    """Mounts specified container ID and returns the container mount point.
+    """Mounts specified container ID from a custom container root directory.
 
     Args:
         container_id: ID of the container to be mounted.
@@ -214,26 +125,26 @@ def _mount_container(
         )
         return None
 
-    # Try mounting as containerd container
-    returned_container_mount_dir: str | None = _mount_containerd_container(
-        container_id, container_namespace, container_root_dir, container_mount_dir
-    )
-    if returned_container_mount_dir:
-        return returned_container_mount_dir
-
-    # Try mounting as Docker container
-    returned_container_mount_dir = _mount_docker_container(
-        container_id, container_namespace, container_root_dir, container_mount_dir
-    )
-    if returned_container_mount_dir:
-        return returned_container_mount_dir
+    for root_flag in ("--containerd-root", "--docker-root"):
+        command: list[str] = [
+            CE_BINARY,
+            root_flag,
+            container_root_dir,
+            "mount",
+            container_id,
+            container_mount_dir,
+        ]
+        mounted_dir: str | None = _run_mount_command(
+            command, container_id, container_root_dir, container_mount_dir
+        )
+        if mounted_dir:
+            return mounted_dir
 
     return None
 
 
 def mount_container(
     container_id: str,
-    container_namespace: str,
     disk_mount_dir: str,
     container_mount_dir: str,
     container_root_dir: Optional[str] = None,
@@ -244,29 +155,25 @@ def mount_container(
         container_id: ID of the container to be mounted.
         disk_mount_dir: Mount point of the disk containing the container.
         container_mount_dir: Path to mount the container.
-        container_root_dir: Absolute path of the container root directory in the disk.
-            If this value is not present, default directory is used for containerd and Docker.
+        container_root_dir: Optional custom container root directory path.
+            If omitted, container-explorer discovers containerd, Docker, and
+            Podman roots under disk_mount_dir via --image-root.
 
     Returns:
         Path where container is mounted or None.
     """
     logger.info("Attempting to mount container ID: %s", container_id)
 
-    container_root_path = None
-
-    # Mounting container located at custom directory.
     if container_root_dir:
         container_root_path = os.path.join(disk_mount_dir, container_root_dir)
         logger.info("Using custom container root path: %s", container_root_path)
 
-        _container_mount_dir: str | None = _mount_container(
-            container_id, container_namespace, container_root_path, container_mount_dir
+        mounted_dir: str | None = _mount_container(
+            container_id, container_root_path, container_mount_dir
         )
-        if _container_mount_dir:
-            return _container_mount_dir
+        if mounted_dir:
+            return mounted_dir
 
-        # If custom container_root_dir is provided, we are not going to check
-        # the default locations for Docker and containerd paths.
         logger.error(
             "Failed to mount container %s from custom path %s",
             container_id,
@@ -274,29 +181,21 @@ def mount_container(
         )
         return None
 
-    # Attempt mounting as containerd container.
-    container_root_path = os.path.join(disk_mount_dir, "var", "lib", "containerd")
-    logger.info("Trying default containerd root path: %s", container_root_path)
-    _container_mount_dir = _mount_container(
-        container_id, container_namespace, container_root_path, container_mount_dir
+    command: list[str] = [
+        CE_BINARY,
+        "--image-root",
+        disk_mount_dir,
+        "mount",
+        container_id,
+        container_mount_dir,
+    ]
+    mounted_dir = _run_mount_command(
+        command, container_id, disk_mount_dir, container_mount_dir
     )
-    if _container_mount_dir:
-        return _container_mount_dir
-    logger.info(
-        "Mount attempt failed for default containerd path %s", container_root_path
-    )
+    if mounted_dir:
+        return mounted_dir
 
-    # Attempt mounting as Docker container.
-    container_root_path = os.path.join(disk_mount_dir, "var", "lib", "docker")
-    logger.info("Trying default Docker root path: %s", container_root_path)
-    _container_mount_dir = _mount_container(
-        container_id, container_namespace, container_root_path, container_mount_dir
-    )
-    if _container_mount_dir:
-        return _container_mount_dir
-    logger.info("Mount attempt failed for default Docker path %s", container_root_path)
-
-    logger.error("Failed to mount container %s using default paths.", container_id)
+    logger.error("Failed to mount container %s from %s.", container_id, disk_mount_dir)
     return None
 
 

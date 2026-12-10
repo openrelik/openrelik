@@ -239,61 +239,28 @@ def run_container_drift(
     input_file: dict[str, Any], output_path: str, log_file: OutputFile, mountpoint: str
 ) -> list[dict]:
     """Run container drift on input file and return container drift data."""
-    drift_data: list[dict] = []
-
     # Temporary directory to save the container drift output file produced by container-explorer
     temp_dir: str = os.path.join(output_path, uuid4().hex)
     os.mkdir(temp_dir)
     logger.debug("Created temp directory to store container drift output %s", temp_dir)
 
-    # TODO(rmaskey): Update container-explorer to run container drift on Docker and containerd using
-    # single command.
-    #
-    # container drift must be run for containerd and Docker separately.
-    containerd_drift_data: list[dict] = _run_containerd_drift(mountpoint, temp_dir)
-    if containerd_drift_data:
-        drift_data.extend(containerd_drift_data)
-
-    docker_drift_data: list[dict] = _run_docker_drift(mountpoint, temp_dir)
-    if docker_drift_data:
-        drift_data.extend(docker_drift_data)
-
-    # Clean up temporary directory
-    if os.path.exists(temp_dir):
-        shutil.rmtree(temp_dir)
+    try:
+        drift_data: list[dict] = _run_drift(mountpoint, temp_dir)
+    finally:
+        if os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir)
 
     return drift_data
 
 
-def _run_containerd_drift(mountpoint: str, temp_dir: str) -> list[dict]:
-    """Run containerd drift and return drift data."""
+def _run_drift(mountpoint: str, temp_dir: str) -> list[dict]:
+    """Run container drift across all runtimes and return drift data."""
     output_file: OutputFile = create_output_file(
-        output_base_path=temp_dir, display_name="containerd_drift", extension="json"
+        output_base_path=temp_dir, display_name="container_drift", extension="json"
     )
 
     command: list[str] = [
         CE_BINARY,
-        "--image-root",
-        mountpoint,
-        "--output-file",
-        output_file.path,
-        "--output",
-        "json",
-        "drift",
-    ]
-
-    return _run_container_explorer(command, output_file.path)
-
-
-def _run_docker_drift(mountpoint: str, temp_dir: str) -> list[dict]:
-    """Run containerd drift and return drift data."""
-    output_file: OutputFile = create_output_file(
-        output_base_path=temp_dir, display_name="docker_drift", extension="json"
-    )
-
-    command: list[str] = [
-        CE_BINARY,
-        "--docker-managed",
         "--image-root",
         mountpoint,
         "--output-file",
@@ -308,22 +275,22 @@ def _run_docker_drift(mountpoint: str, temp_dir: str) -> list[dict]:
 
 def _run_container_explorer(command: list[str], output_file_path: str) -> list[dict]:
     """Run container-explorer and return the output."""
-    try:
-        logger.debug("Running container-explorer command: %s", " ".join(command))
+    logger.debug("Running container-explorer command: %s", " ".join(command))
 
-        process: subprocess.CompletedProcess = subprocess.run(
-            command, capture_output=True, check=False, text=True
+    process: subprocess.CompletedProcess = subprocess.run(
+        command, capture_output=True, check=False, text=True
+    )
+    if process.returncode != 0:
+        details = (process.stderr or process.stdout or "").strip()
+        logger.error(
+            "container-explorer ran with error (exit %d): %s",
+            process.returncode,
+            details,
         )
-        if process.returncode != 0:
-            logger.error("container-explorer ran with error: %s", process.stderr)
-            return []
-
-        logger.debug("container-explorer ran successfully")
-        return _get_container_drift_data(output_file_path)
-
-    except subprocess.CalledProcessError as e:
-        logger.error("Error running container-explorer command: %s", str(e))
         return []
+
+    logger.debug("container-explorer ran successfully")
+    return _get_container_drift_data(output_file_path)
 
 
 def _get_container_drift_data(path: str) -> list[dict]:

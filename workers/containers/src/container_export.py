@@ -128,20 +128,20 @@ def export_container(
         "--image-root",
         disk_mount_dir,
         "export",
-        container_id,
-        container_export_dir,
     ]
 
     # Container-Explorer binary supports exporting as disk image and .tar.gz archive.
-    # Building the export type based on user selection.
+    # Subcommand flags must precede positional arguments for urfave/cli v1.
     if task_config.get("export_image"):
         export_command.append("--image")
     if task_config.get("export_archive"):
         export_command.append("--archive")
 
-    # Using default if user did not selection an export type.
+    # Using default if user did not select an export type.
     if "--image" not in export_command and "--archive" not in export_command:
         export_command.append("--image")
+
+    export_command.extend([container_id, container_export_dir])
 
     output_files: list[OutputFile] = []
     logger.debug(
@@ -187,7 +187,11 @@ def export_container(
 
                 output_files.append(output_file)
         else:
-            _log_message: str = f"Error exporting container {container_id}"
+            details = (process.stderr or process.stdout or "").strip()
+            _log_message: str = (
+                f"Error exporting container {container_id} "
+                f"(exit {process.returncode}): {details}"
+            )
             logger.error(_log_message)
             log_entry(log_file, _log_message)
     except subprocess.CalledProcessError as err:
@@ -225,24 +229,25 @@ def export_all_containers(
         disk_mount_dir,
         "export",
         "--all",
-        container_export_dir,
     ]
 
     # Container-Explorer binary supports exporting as disk image and .tar.gz archive.
-    # Building the export type based on user selection.
+    # Subcommand flags must precede positional arguments for urfave/cli v1.
     if task_config.get("export_image"):
         export_command.append("--image")
     if task_config.get("export_archive"):
         export_command.append("--archive")
 
-    # Using default if user did not selection an export type.
+    # Using default if user did not select an export type.
     if "--image" not in export_command and "--archive" not in export_command:
         export_command.append("--image")
 
     # Filter container to export using container label key-value pairs.
-    filter: str | None = task_config.get("filter")
-    if filter:
-        export_command.extend(["--filter", filter])
+    label_filter: str | None = task_config.get("filter")
+    if label_filter:
+        export_command.extend(["--filter", label_filter])
+
+    export_command.append(container_export_dir)
 
     output_files: list[OutputFile] = []
 
