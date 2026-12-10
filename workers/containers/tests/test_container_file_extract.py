@@ -459,7 +459,6 @@ class TestContainerFileExtract(unittest.TestCase):
         mock_os_mkdir.assert_called_once_with(expected_temp_container_mount_dir)
         mock_mount_container.assert_called_once_with(
             container_id_to_process,
-            container_namespace_to_process,
             mock_disk_mountpoint,
             expected_temp_container_mount_dir,
         )

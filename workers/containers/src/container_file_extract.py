@@ -328,16 +328,8 @@ def run_container_file_extraction(
         os.mkdir(container_mount_dir)
         logger.debug("Created container mount directory %s", container_mount_dir)
 
-        container_namespace: str = containers[container_id].get("Namespace", "")
-        if not container_namespace:
-            logger.info(
-                "No defined container namespace for %s. Using default as the namespace",
-                container_id,
-            )
-            container_namespace = "default"
-
         ret_container_mount_dir: str | None = mount_container(
-            container_id, container_namespace, disk_mountpoint, container_mount_dir
+            container_id, disk_mountpoint, container_mount_dir
         )
         if not ret_container_mount_dir or ret_container_mount_dir != container_mount_dir:
             logger.error(

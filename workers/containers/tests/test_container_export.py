@@ -27,6 +27,7 @@ from src.container_export import (
     export_container,
     export_all_containers,
 )
+from src.utils import CE_BINARY
 
 mock_log_file_instance = MagicMock()
 mock_log_file_instance.path = "/fake/output/container_export.log"
@@ -164,7 +165,7 @@ class TestContainerExport(unittest.TestCase):
         mock_log_file = mock_log_file_instance
         mock_log_entry.assert_called_once_with(
             mock_log_file,
-            f"Error exporting container {container_id}",
+            f"Error exporting container {container_id} (exit 1): err",
         )
 
         self.assertEqual(result, [])
@@ -307,6 +308,146 @@ class TestContainerExport(unittest.TestCase):
 
         self.assertEqual(result, "encoded_result")
         mock_create_task_result.assert_called_once()
+
+    @patch("src.container_export.logger")
+    @patch("src.container_export.os.path.join")
+    @patch("src.container_export.os.mkdir")
+    @patch("src.container_export.os.listdir", return_value=[])
+    @patch("src.container_export.subprocess.run")
+    @patch("src.container_export.shutil.rmtree")
+    def test_export_container_places_flags_before_positional_args(
+        self,
+        _mock_rmtree,
+        mock_subprocess_run,
+        _mock_listdir,
+        _mock_mkdir,
+        mock_os_path_join,
+        _mock_logger,
+    ):
+        """Places --image and --archive before container_id and output dir."""
+        mock_os_path_join.return_value = "/fake/output/container_export_dir"
+        mock_subprocess_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+        export_container(
+            self.input_file,
+            self.output_path,
+            self.log_file,
+            self.disk_mount_dir,
+            self.container_id,
+            {"export_image": False, "export_archive": True},
+        )
+
+        mock_subprocess_run.assert_called_once_with(
+            [
+                CE_BINARY,
+                "--support-container-data",
+                "/opt/container-explorer/etc/supportcontainer.yaml",
+                "--image-root",
+                self.disk_mount_dir,
+                "export",
+                "--archive",
+                self.container_id,
+                "/fake/output/container_export_dir",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+
+    @patch("src.container_export.logger")
+    @patch("src.container_export.os.path.join")
+    @patch("src.container_export.os.mkdir")
+    @patch("src.container_export.os.listdir", return_value=[])
+    @patch("src.container_export.subprocess.run")
+    @patch("src.container_export.shutil.rmtree")
+    def test_export_container_defaults_to_image_before_positional_args(
+        self,
+        _mock_rmtree,
+        mock_subprocess_run,
+        _mock_listdir,
+        _mock_mkdir,
+        mock_os_path_join,
+        _mock_logger,
+    ):
+        """Defaults to --image before positional args when no export type is chosen."""
+        mock_os_path_join.return_value = "/fake/output/container_export_dir"
+        mock_subprocess_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+        export_container(
+            self.input_file,
+            self.output_path,
+            self.log_file,
+            self.disk_mount_dir,
+            self.container_id,
+            {},
+        )
+
+        mock_subprocess_run.assert_called_once_with(
+            [
+                CE_BINARY,
+                "--support-container-data",
+                "/opt/container-explorer/etc/supportcontainer.yaml",
+                "--image-root",
+                self.disk_mount_dir,
+                "export",
+                "--image",
+                self.container_id,
+                "/fake/output/container_export_dir",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+
+    @patch("src.container_export.logger")
+    @patch("src.container_export.os.path.join")
+    @patch("src.container_export.os.mkdir")
+    @patch("src.container_export.os.listdir", return_value=[])
+    @patch("src.container_export.subprocess.run")
+    @patch("src.container_export.shutil.rmtree")
+    def test_export_all_containers_places_flags_before_output_dir(
+        self,
+        _mock_rmtree,
+        mock_subprocess_run,
+        _mock_listdir,
+        _mock_mkdir,
+        mock_os_path_join,
+        _mock_logger,
+    ):
+        """Places --archive and --filter before output dir in export --all."""
+        mock_os_path_join.return_value = "/fake/output/container_export_dir"
+        mock_subprocess_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+        export_all_containers(
+            self.input_file,
+            self.output_path,
+            self.log_file,
+            self.disk_mount_dir,
+            {
+                "export_image": False,
+                "export_archive": True,
+                "filter": "io.kubernetes.pod.namespace=appspace",
+            },
+        )
+
+        mock_subprocess_run.assert_called_once_with(
+            [
+                CE_BINARY,
+                "--support-container-data",
+                "/opt/container-explorer/etc/supportcontainer.yaml",
+                "--image-root",
+                self.disk_mount_dir,
+                "export",
+                "--all",
+                "--archive",
+                "--filter",
+                "io.kubernetes.pod.namespace=appspace",
+                "/fake/output/container_export_dir",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
 
 
 if __name__ == "__main__":
