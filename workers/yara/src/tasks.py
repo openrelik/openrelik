@@ -104,6 +104,7 @@ class SkippedInput:
 
     input_name: str
     reason: str
+    is_error: bool = True
 
 
 def validate_scan_target(path: str, display_name: str = "input") -> None:
@@ -319,16 +320,6 @@ def command(
             )
         raise RuntimeError("No input files were provided to Yara scan.")
     input_files = resolved_inputs
-    fraken_output = create_output_file(
-        output_path, display_name="fraken_out.jsonl", data_type="yara:yara-scan:jsonl"
-    )
-    fraken_stderr = create_output_file(
-        output_path,
-        display_name="fraken_stderr.log",
-        data_type="yara:yara-scan:log",
-    )
-    output_files.append(fraken_output.to_dict())
-    task_files.append(fraken_stderr.to_dict())
 
     input_files_map = {}
     for input_file in input_files:
@@ -336,6 +327,7 @@ def command(
             input_file.get("path", input_file.get("uuid", "UNKNOWN FILE"))
         ] = input_file.get("display_name", "UNKNOWN FILE NAME")
 
+    fraken_output = None
     disks_mounted = []
     try:
         folders_and_files = []
@@ -414,14 +406,17 @@ def command(
                 if not mountpoints:
                     skipped_inputs.append(
                         SkippedInput(
-                            input_file.get("display_name", input_file_path),
+                            display_name,
                             "No mountpoints returned for input file.",
+                            is_error=False,
                         )
                     )
-                    logger.error(
+                    logger.warning(
                         "No mountpoints returned for input file %s",
-                        input_file.get("display_name"),
+                        display_name,
                     )
+                    disks_mounted.pop()
+                    bd.umount()
                     continue
                 for mountpoint in mountpoints:
                     try:
@@ -444,43 +439,59 @@ def command(
                 folders_and_files.append(input_file_path)
 
         if not folders_and_files:
-            message = "No scan targets were produced from input files."
-            if skipped_inputs:
-                last_skipped_input = skipped_inputs[-1]
-                message = (
-                    f"{message} Last skipped input error: "
+            skipped_errors = [s for s in skipped_inputs if s.is_error]
+            if skipped_errors:
+                last_skipped_input = skipped_errors[-1]
+                raise RuntimeError(
+                    "No scan targets were produced from input files. "
+                    "Last skipped input error: "
                     f"{last_skipped_input.input_name}: {last_skipped_input.reason}"
                 )
-            raise RuntimeError(message)
-
-        cmd = ["fraken"] + folders_and_files + [f"{all_yara.path}"]
-        logger.info(
-            "fraken-x scan targets: %s",
-            folders_and_files[1::2],
-        )
-        logger.debug(f"fraken-x command: {cmd}")
-        with (
-            open(fraken_output.path, "w+", encoding="utf-8") as log,
-            open(fraken_stderr.path, "w+", encoding="utf-8") as stderr_log,
-        ):
-            send_progress(self, "Running Yara scan")
-            process = subprocess.run(
-                cmd,
-                stdout=log,
-                stderr=stderr_log,
-                check=False,
-                text=True,
+            logger.warning(
+                "No scan targets were produced from input files; skipping Yara scan."
             )
-
-        if os.path.getsize(fraken_stderr.path) > 0:
-            logger.info(f"fraken-x stderr written to {fraken_stderr.path}")
-
-        if process.returncode != 0:
-            raise RuntimeError(
-                "An error occurred while running fraken-x. "
-                f"Exit code: {process.returncode}. "
-                f"See stderr log for details: {fraken_stderr.path}"
+        else:
+            fraken_output = create_output_file(
+                output_path,
+                display_name="fraken_out.jsonl",
+                data_type="yara:yara-scan:jsonl",
             )
+            fraken_stderr = create_output_file(
+                output_path,
+                display_name="fraken_stderr.log",
+                data_type="yara:yara-scan:log",
+            )
+            output_files.append(fraken_output.to_dict())
+            task_files.append(fraken_stderr.to_dict())
+
+            cmd = ["fraken"] + folders_and_files + [f"{all_yara.path}"]
+            logger.info(
+                "fraken-x scan targets: %s",
+                folders_and_files[1::2],
+            )
+            logger.debug(f"fraken-x command: {cmd}")
+            with (
+                open(fraken_output.path, "w+", encoding="utf-8") as log,
+                open(fraken_stderr.path, "w+", encoding="utf-8") as stderr_log,
+            ):
+                send_progress(self, "Running Yara scan")
+                process = subprocess.run(
+                    cmd,
+                    stdout=log,
+                    stderr=stderr_log,
+                    check=False,
+                    text=True,
+                )
+
+            if os.path.getsize(fraken_stderr.path) > 0:
+                logger.info(f"fraken-x stderr written to {fraken_stderr.path}")
+
+            if process.returncode != 0:
+                raise RuntimeError(
+                    "An error occurred while running fraken-x. "
+                    f"Exit code: {process.returncode}. "
+                    f"See stderr log for details: {fraken_stderr.path}"
+                )
     except RuntimeError as e:
         logger.error("Error encountered: %s", str(e))
         raise
@@ -490,7 +501,7 @@ def command(
                 logger.debug(f"Unmounting image {blockdevice.image_path}")
                 blockdevice.umount()
 
-    if os.path.exists(fraken_output.path):
+    if fraken_output and os.path.exists(fraken_output.path):
         with open(fraken_output.path, "r", encoding="utf-8") as json_file:
             matches_list_list = list(json_file)
 
@@ -511,7 +522,8 @@ def command(
                         )
                     )
 
-    cleanup_fraken_output_log(fraken_output)
+    if fraken_output:
+        cleanup_fraken_output_log(fraken_output)
 
     report = generate_report_from_matches(all_matches, skipped_inputs)
     report_file = create_output_file(
@@ -528,6 +540,6 @@ def command(
         output_files=output_files,
         task_files=task_files,
         workflow_id=workflow_id,
-        command="fraken",
+        command="fraken" if fraken_output else "",
         task_report=report.to_dict(),
     )

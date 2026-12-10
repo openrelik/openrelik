@@ -608,7 +608,7 @@ class BlockDevice:
             devname (str): block device or partitions device name.
 
         Returns:
-            str: The filesystem type.
+            str: The filesystem type, or "" if blkid finds no filesystem/token.
 
         Raises:
           RuntimeError: If there was an error running blkid.
@@ -620,6 +620,9 @@ class BlockDevice:
         )
         if process.returncode == 0:
             return process.stdout.strip()
+        elif process.returncode == 2 and devname and os.path.exists(devname):
+            # blkid returns 2 when no filesystem/token is found on an existing device.
+            return ""
         else:
             logger.error(
                 f"Error running blkid on {devname}: {process.stderr} {process.stdout}"
