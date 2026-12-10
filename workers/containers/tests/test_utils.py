@@ -25,8 +25,6 @@ from unittest import mock
 from unittest.mock import patch
 
 from src.utils import (
-    _mount_container,
-    _run_mount_command,
     CE_BINARY,
     container_root_exists,
     log_entry,
@@ -69,31 +67,22 @@ class TestContainerWorkerUtils(unittest.TestCase):
         )
         self.patcher_os_path_ismount.start()
 
-        # Mock os.path.exists
-        self.mock_os_path_exists = mock.MagicMock(specs=os.path.exists)
-        self.patcher_os_path_exists = mock.patch(
-            "src.utils.os.path.exists", self.mock_os_path_exists
-        )
-        self.patcher_os_path_exists.start()
-        self.mock_os_path_exists.return_value = True
-
     def tearDown(self) -> None:
         """Tear down test environment."""
         self.patcher_logger.stop()
         self.patcher_subprocess.stop()
         self.patcher_listdir.stop()
         self.patcher_os_path_ismount.stop()
-        self.patcher_os_path_exists.stop()
 
-    def test__run_mount_command_success(self) -> None:
-        """Test successful container mount command."""
+    def test_mount_container_success(self) -> None:
+        """Mounts via --image-root without removed --namespace or --docker-managed flags."""
         container_id: str = "abc123edf"
-        source_dir: str = "/mnt/abcdef"
+        disk_mount_dir: str = "/mnt/abcdef"
         container_mount_dir: str = "/mnt/aabbcc"
-        command: list[str] = [
+        expected_command: list[str] = [
             CE_BINARY,
             "--image-root",
-            source_dir,
+            disk_mount_dir,
             "mount",
             container_id,
             container_mount_dir,
@@ -105,33 +94,36 @@ class TestContainerWorkerUtils(unittest.TestCase):
             stderr="",
         )
 
-        result: str | None = _run_mount_command(
-            command, container_id, source_dir, container_mount_dir
+        result: str | None = mount_container(
+            container_id, disk_mount_dir, container_mount_dir
         )
         self.assertEqual(result, container_mount_dir)
 
         self.mock_subprocess_run.assert_called_once_with(
-            command,
+            expected_command,
             capture_output=True,
             check=True,
             text=True,
             timeout=60,
         )
+        cmd = self.mock_subprocess_run.call_args.args[0]
+        self.assertNotIn("--namespace", cmd)
+        self.assertNotIn("--docker-managed", cmd)
         self.mock_logger.info.assert_any_call(
             "Successfully mounted container %s at %s",
             container_id,
             container_mount_dir,
         )
 
-    def test__run_mount_command_failure_logs_stderr(self) -> None:
-        """Test failed container mount command logs exit code and stderr."""
+    def test_mount_container_failure_logs_stderr(self) -> None:
+        """Logs exit code and stderr when mount command fails."""
         container_id: str = "abc123edf"
-        source_dir: str = "/mnt/abcdef"
+        disk_mount_dir: str = "/mnt/abcdef"
         container_mount_dir: str = "/mnt/aabbcc"
-        command: list[str] = [
+        expected_command: list[str] = [
             CE_BINARY,
             "--image-root",
-            source_dir,
+            disk_mount_dir,
             "mount",
             container_id,
             container_mount_dir,
@@ -140,17 +132,17 @@ class TestContainerWorkerUtils(unittest.TestCase):
         expected_stderr: str = "mount command failed internally"
         self.mock_subprocess_run.side_effect = subprocess.CalledProcessError(
             returncode=1,
-            cmd=" ".join(command),
+            cmd=" ".join(expected_command),
             stderr=expected_stderr,
         )
 
-        result: str | None = _run_mount_command(
-            command, container_id, source_dir, container_mount_dir
+        result: str | None = mount_container(
+            container_id, disk_mount_dir, container_mount_dir
         )
         self.assertIsNone(result)
 
         self.mock_subprocess_run.assert_called_once_with(
-            command,
+            expected_command,
             capture_output=True,
             check=True,
             text=True,
@@ -159,20 +151,20 @@ class TestContainerWorkerUtils(unittest.TestCase):
         self.mock_logger.error.assert_any_call(
             "Container explorer failed to mount container %s from %s (exit %d): %s",
             container_id,
-            source_dir,
+            disk_mount_dir,
             1,
             expected_stderr,
         )
 
-    def test__run_mount_command_failure_falls_back_to_stdout(self) -> None:
-        """Test failed container mount command logs stdout when stderr is empty."""
+    def test_mount_container_failure_falls_back_to_stdout(self) -> None:
+        """Logs stdout when mount command fails with empty stderr."""
         container_id: str = "abc123edf"
-        source_dir: str = "/mnt/abcdef"
+        disk_mount_dir: str = "/mnt/abcdef"
         container_mount_dir: str = "/mnt/aabbcc"
-        command: list[str] = [
+        expected_command: list[str] = [
             CE_BINARY,
             "--image-root",
-            source_dir,
+            disk_mount_dir,
             "mount",
             container_id,
             container_mount_dir,
@@ -180,43 +172,43 @@ class TestContainerWorkerUtils(unittest.TestCase):
 
         self.mock_subprocess_run.side_effect = subprocess.CalledProcessError(
             returncode=1,
-            cmd=" ".join(command),
-            output="level=error msg=\"container not found\"\n",
+            cmd=" ".join(expected_command),
+            output='level=error msg="container not found"\n',
             stderr="",
         )
 
-        result: str | None = _run_mount_command(
-            command, container_id, source_dir, container_mount_dir
+        result: str | None = mount_container(
+            container_id, disk_mount_dir, container_mount_dir
         )
         self.assertIsNone(result)
         self.mock_logger.error.assert_any_call(
             "Container explorer failed to mount container %s from %s (exit %d): %s",
             container_id,
-            source_dir,
+            disk_mount_dir,
             1,
             'level=error msg="container not found"',
         )
 
-    def test__run_mount_command_timeout(self) -> None:
-        """Test container mount command timeout."""
+    def test_mount_container_timeout(self) -> None:
+        """Returns None and logs error when mount command times out."""
         container_id: str = "abc123edf"
-        source_dir: str = "/mnt/abcdef"
+        disk_mount_dir: str = "/mnt/abcdef"
         container_mount_dir: str = "/mnt/aabbcc"
-        command: list[str] = [
+        expected_command: list[str] = [
             CE_BINARY,
             "--image-root",
-            source_dir,
+            disk_mount_dir,
             "mount",
             container_id,
             container_mount_dir,
         ]
 
         self.mock_subprocess_run.side_effect = subprocess.TimeoutExpired(
-            cmd=" ".join(command), timeout=60
+            cmd=" ".join(expected_command), timeout=60
         )
 
-        result: str | None = _run_mount_command(
-            command, container_id, source_dir, container_mount_dir
+        result: str | None = mount_container(
+            container_id, disk_mount_dir, container_mount_dir
         )
         self.assertIsNone(result)
 
@@ -224,18 +216,18 @@ class TestContainerWorkerUtils(unittest.TestCase):
         self.mock_logger.error.assert_any_call(
             "Timeout expired while mounting container %s from %s",
             container_id,
-            source_dir,
+            disk_mount_dir,
         )
 
-    def test__run_mount_command_file_not_found(self) -> None:
-        """Test container mount when subprocess.run raises FileNotFoundError."""
+    def test_mount_container_file_not_found(self) -> None:
+        """Returns None when ce binary does not exist."""
         container_id: str = "abc123edf"
-        source_dir: str = "/mnt/abcdef"
+        disk_mount_dir: str = "/mnt/abcdef"
         container_mount_dir: str = "/mnt/aabbcc"
-        command: list[str] = [
+        expected_command: list[str] = [
             CE_BINARY,
             "--image-root",
-            source_dir,
+            disk_mount_dir,
             "mount",
             container_id,
             container_mount_dir,
@@ -245,27 +237,27 @@ class TestContainerWorkerUtils(unittest.TestCase):
             2, "No such file or directory", CE_BINARY
         )
 
-        result: str | None = _run_mount_command(
-            command, container_id, source_dir, container_mount_dir
+        result: str | None = mount_container(
+            container_id, disk_mount_dir, container_mount_dir
         )
         self.assertIsNone(result)
 
         self.mock_subprocess_run.assert_called_once_with(
-            command, capture_output=True, check=True, text=True, timeout=60
+            expected_command, capture_output=True, check=True, text=True, timeout=60
         )
         self.mock_logger.error.assert_any_call(
             "Container explorer binary %s does not exist.", CE_BINARY
         )
 
-    def test__run_mount_command_permission_error(self) -> None:
-        """Test container mount when subprocess.run raises PermissionError."""
+    def test_mount_container_permission_error(self) -> None:
+        """Returns None when ce binary cannot be executed."""
         container_id: str = "abc123edf"
-        source_dir: str = "/mnt/abcdef"
+        disk_mount_dir: str = "/mnt/abcdef"
         container_mount_dir: str = "/mnt/aabbcc"
-        command: list[str] = [
+        expected_command: list[str] = [
             CE_BINARY,
             "--image-root",
-            source_dir,
+            disk_mount_dir,
             "mount",
             container_id,
             container_mount_dir,
@@ -273,13 +265,13 @@ class TestContainerWorkerUtils(unittest.TestCase):
 
         self.mock_subprocess_run.side_effect = PermissionError("Permission denied")
 
-        result: str | None = _run_mount_command(
-            command, container_id, source_dir, container_mount_dir
+        result: str | None = mount_container(
+            container_id, disk_mount_dir, container_mount_dir
         )
         self.assertIsNone(result)
 
         self.mock_subprocess_run.assert_called_once_with(
-            command,
+            expected_command,
             capture_output=True,
             check=True,
             text=True,
@@ -289,16 +281,16 @@ class TestContainerWorkerUtils(unittest.TestCase):
             "Permission denied to execute container-explorer binary."
         )
 
-    def test__run_mount_command_exception(self) -> None:
-        """Test container mount propagates unexpected exceptions."""
+    def test_mount_container_exception(self) -> None:
+        """Propagates unexpected exceptions from subprocess.run."""
         container_id: str = "abc123edf"
-        source_dir: str = "/mnt/abcdef"
+        disk_mount_dir: str = "/mnt/abcdef"
         container_mount_dir: str = "/mnt/aabbcc"
         expected_exception = Exception("A very generic unhandled test exception")
-        command: list[str] = [
+        expected_command: list[str] = [
             CE_BINARY,
             "--image-root",
-            source_dir,
+            disk_mount_dir,
             "mount",
             container_id,
             container_mount_dir,
@@ -307,327 +299,17 @@ class TestContainerWorkerUtils(unittest.TestCase):
         self.mock_subprocess_run.side_effect = expected_exception
 
         with self.assertRaises(Exception) as context_manager:
-            _run_mount_command(command, container_id, source_dir, container_mount_dir)
+            mount_container(container_id, disk_mount_dir, container_mount_dir)
 
         self.assertIs(context_manager.exception, expected_exception)
 
         self.mock_subprocess_run.assert_called_once_with(
-            command,
+            expected_command,
             capture_output=True,
             check=True,
             text=True,
             timeout=60,
         )
-
-    @patch("src.utils._run_mount_command")
-    def test__mount_container_containerd_success(self, mock_run_mount_command) -> None:
-        """Test successful container mount via containerd root."""
-        container_id: str = "abc123def"
-        container_root_dir: str = "/mnt/abcdef/var/lib/containerd"
-        container_mount_dir: str = "/mnt/aabbcc"
-
-        mock_run_mount_command.return_value = container_mount_dir
-
-        result: str | None = _mount_container(
-            container_id,
-            container_root_dir,
-            container_mount_dir,
-        )
-
-        self.assertEqual(result, container_mount_dir)
-        self.mock_os_path_exists.assert_called_once_with(container_root_dir)
-        mock_run_mount_command.assert_called_once_with(
-            [
-                CE_BINARY,
-                "--containerd-root",
-                container_root_dir,
-                "mount",
-                container_id,
-                container_mount_dir,
-            ],
-            container_id,
-            container_root_dir,
-            container_mount_dir,
-        )
-
-    @patch("src.utils._run_mount_command")
-    def test__mount_container_docker_success(self, mock_run_mount_command) -> None:
-        """Test container mount falls back to docker root."""
-        container_id: str = "abc123def"
-        container_root_dir: str = "/mnt/abcdef/var/lib/docker"
-        container_mount_dir: str = "/mnt/aabbcc"
-
-        mock_run_mount_command.side_effect = [None, container_mount_dir]
-
-        result: str | None = _mount_container(
-            container_id,
-            container_root_dir,
-            container_mount_dir,
-        )
-
-        self.assertEqual(result, container_mount_dir)
-        self.mock_os_path_exists.assert_called_once_with(container_root_dir)
-        mock_run_mount_command.assert_has_calls(
-            [
-                mock.call(
-                    [
-                        CE_BINARY,
-                        "--containerd-root",
-                        container_root_dir,
-                        "mount",
-                        container_id,
-                        container_mount_dir,
-                    ],
-                    container_id,
-                    container_root_dir,
-                    container_mount_dir,
-                ),
-                mock.call(
-                    [
-                        CE_BINARY,
-                        "--docker-root",
-                        container_root_dir,
-                        "mount",
-                        container_id,
-                        container_mount_dir,
-                    ],
-                    container_id,
-                    container_root_dir,
-                    container_mount_dir,
-                ),
-            ]
-        )
-
-    @patch("src.utils._run_mount_command")
-    def test__mount_container_failure(self, mock_run_mount_command) -> None:
-        """Test _mount_container failure."""
-        container_id: str = "abc123def"
-        container_root_dir: str = "/mnt/abcdef/var/lib/docker"
-        container_mount_dir: str = "/mnt/aabbcc"
-
-        mock_run_mount_command.return_value = None
-
-        result: str | None = _mount_container(
-            container_id, container_root_dir, container_mount_dir
-        )
-        self.assertIsNone(result)
-        self.mock_os_path_exists.assert_called_once_with(container_root_dir)
-        self.assertEqual(mock_run_mount_command.call_count, 2)
-
-    @patch("src.utils._run_mount_command")
-    def test__mount_container_invalid_root_dir(self, mock_run_mount_command) -> None:
-        """Test _mount_container skips when root directory does not exist."""
-        container_id: str = "abc123def"
-        container_root_dir: str = "/mnt/abcdef/var/lib/docker"
-        container_mount_dir: str = "/mnt/aabbcc"
-
-        self.mock_os_path_exists.return_value = False
-
-        result: str | None = _mount_container(
-            container_id, container_root_dir, container_mount_dir
-        )
-        self.assertIsNone(result)
-        mock_run_mount_command.assert_not_called()
-
-        self.mock_logger.debug.assert_any_call(
-            "Container root directory %s does not exist, skipping mount attempt.",
-            container_root_dir,
-        )
-
-    @patch("src.utils._run_mount_command")
-    def test_mount_container_success(self, mock_run_mount_command) -> None:
-        """Tests mount_container success."""
-        container_id: str = "abc123def"
-        disk_mount_dir: str = "/mnt/disk_mount_dir"
-        container_mount_dir: str = "/mnt/container_mount_dir"
-
-        mock_run_mount_command.return_value = container_mount_dir
-
-        result: str | None = mount_container(
-            container_id, disk_mount_dir, container_mount_dir
-        )
-
-        self.assertEqual(result, container_mount_dir)
-
-    @patch("src.utils._run_mount_command")
-    def test_mount_container_failure_when_default_fails(
-        self, mock_run_mount_command
-    ) -> None:
-        """Tests mount_container returns None when --image-root mount fails."""
-        container_id: str = "abc123def"
-        disk_mount_dir: str = "/mnt/disk_mount_dir"
-        container_mount_dir: str = "/mnt/container_mount_dir"
-
-        mock_run_mount_command.return_value = None
-
-        result: str | None = mount_container(
-            container_id,
-            disk_mount_dir,
-            container_mount_dir,
-            container_root_dir=None,
-        )
-
-        self.assertIsNone(result)
-        mock_run_mount_command.assert_called_once_with(
-            [
-                CE_BINARY,
-                "--image-root",
-                disk_mount_dir,
-                "mount",
-                container_id,
-                container_mount_dir,
-            ],
-            container_id,
-            disk_mount_dir,
-            container_mount_dir,
-        )
-        self.mock_logger.error.assert_any_call(
-            "Failed to mount container %s from %s.", container_id, disk_mount_dir
-        )
-
-    @patch("src.utils._mount_container")
-    def test_mount_container_custom_container_root_dir_valid(
-        self, mock_internal_mount_container
-    ) -> None:
-        """Test mount_container with a custom container root directory."""
-        container_id: str = "abc123def"
-        disk_mount_dir: str = "/mnt/disk_mount_dir"
-        container_mount_dir: str = "/mnt/container_mount_dir"
-        custom_container_root_dir: str = "/data/docker"
-
-        mock_internal_mount_container.return_value = container_mount_dir
-
-        result: str | None = mount_container(
-            container_id,
-            disk_mount_dir,
-            container_mount_dir,
-            custom_container_root_dir,
-        )
-
-        self.assertEqual(result, container_mount_dir)
-
-        expected_custom_path: str = os.path.join(
-            disk_mount_dir, custom_container_root_dir
-        )
-
-        mock_internal_mount_container.assert_called_once_with(
-            container_id,
-            expected_custom_path,
-            container_mount_dir,
-        )
-
-        self.mock_logger.info.assert_any_call(
-            "Using custom container root path: %s", expected_custom_path
-        )
-
-    @patch("src.utils._mount_container")
-    def test_mount_container_custom_container_root_dir_invalid(
-        self, mock_internal_mount_container
-    ) -> None:
-        """Test mount_container with an invalid custom container root directory."""
-        container_id: str = "abc123def"
-        disk_mount_dir: str = "/mnt/disk_mount_dir"
-        container_mount_dir: str = "/mnt/container_mount_dir"
-        custom_container_root_dir: str = "/data/docker"
-
-        mock_internal_mount_container.return_value = None
-
-        result: str | None = mount_container(
-            container_id,
-            disk_mount_dir,
-            container_mount_dir,
-            custom_container_root_dir,
-        )
-
-        self.assertIsNone(result)
-
-        expected_custom_path: str = os.path.join(
-            disk_mount_dir, custom_container_root_dir
-        )
-
-        mock_internal_mount_container.assert_called_once_with(
-            container_id,
-            expected_custom_path,
-            container_mount_dir,
-        )
-
-        self.mock_logger.error.assert_any_call(
-            "Failed to mount container %s from custom path %s",
-            container_id,
-            custom_container_root_dir,
-        )
-
-    def test_mount_container_default_uses_image_root_without_removed_flags(self) -> None:
-        """Mounts via --image-root without removed --namespace or --docker-managed flags."""
-        self.mock_subprocess_run.return_value = mock.MagicMock(
-            returncode=0, stdout="", stderr=""
-        )
-
-        result = mount_container(
-            container_id="abc123def",
-            disk_mount_dir="/mnt/disk_mount_dir",
-            container_mount_dir="/mnt/container_mount_dir",
-        )
-
-        self.assertEqual(result, "/mnt/container_mount_dir")
-        self.mock_subprocess_run.assert_called_once_with(
-            [
-                CE_BINARY,
-                "--image-root",
-                "/mnt/disk_mount_dir",
-                "mount",
-                "abc123def",
-                "/mnt/container_mount_dir",
-            ],
-            capture_output=True,
-            check=True,
-            text=True,
-            timeout=60,
-        )
-
-    def test_mount_container_custom_root_omits_removed_flags(self) -> None:
-        """Custom root mount omits removed --namespace and --docker-managed flags."""
-        self.mock_subprocess_run.side_effect = [
-            subprocess.CalledProcessError(returncode=1, cmd="ce", stderr="not containerd"),
-            mock.MagicMock(returncode=0, stdout="", stderr=""),
-        ]
-
-        result = mount_container(
-            container_id="abc123def",
-            disk_mount_dir="/mnt/disk_mount_dir",
-            container_mount_dir="/mnt/container_mount_dir",
-            container_root_dir="/data/docker",
-        )
-
-        self.assertEqual(result, "/mnt/container_mount_dir")
-        self.assertEqual(self.mock_subprocess_run.call_count, 2)
-        first_cmd = self.mock_subprocess_run.call_args_list[0].args[0]
-        second_cmd = self.mock_subprocess_run.call_args_list[1].args[0]
-        self.assertEqual(
-            first_cmd,
-            [
-                CE_BINARY,
-                "--containerd-root",
-                "/data/docker",
-                "mount",
-                "abc123def",
-                "/mnt/container_mount_dir",
-            ],
-        )
-        self.assertEqual(
-            second_cmd,
-            [
-                CE_BINARY,
-                "--docker-root",
-                "/data/docker",
-                "mount",
-                "abc123def",
-                "/mnt/container_mount_dir",
-            ],
-        )
-        for cmd in (first_cmd, second_cmd):
-            self.assertNotIn("--namespace", cmd)
-            self.assertNotIn("--docker-managed", cmd)
 
     def test_unmount_container_success(self) -> None:
         """Test successful unmount_container."""

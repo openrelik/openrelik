@@ -149,5 +149,5 @@ environment:
 ARG CE_REF=7189cf9eabc12fc2cc5509f803751652fba07be1
 ```
 
-**Note**: The minimum required version of Container Explorer for the OpenRelik container worker is 0.4.0.
+**Note**: The minimum required version of Container Explorer for the OpenRelik container worker is 0.6.0.
 
