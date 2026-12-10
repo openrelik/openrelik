@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
 
 class Workflow(BaseModel):
+    __table_args__ = (Index("ix_workflow_folder_id", "folder_id"),)
+
     display_name: Mapped[str] = mapped_column(UnicodeText, index=True)
     description: Mapped[Optional[str]] = mapped_column(UnicodeText, index=False)
     uuid: Mapped[uuid_module.UUID] = mapped_column(UUID(as_uuid=True))
@@ -75,6 +77,8 @@ class Task(BaseModel):
                 "status_short IS NULL OR status_short NOT IN ('SUCCESS', 'FAILURE', 'REVOKED', 'REJECTED')"
             ),
         ),
+        Index("ix_task_workflow_id", "workflow_id"),
+        Index("ix_task_uuid", "uuid"),
     )
 
     display_name: Mapped[str] = mapped_column(UnicodeText, index=True)
@@ -125,6 +129,8 @@ class TaskReport(BaseModel):
         priority (int): The priority of the report.
         markdown (str): The markdown content of the report.
     """
+
+    __table_args__ = (Index("ix_taskreport_task_id", "task_id"),)
 
     summary: Mapped[str] = mapped_column(UnicodeText, index=False)
     priority: Mapped[int] = mapped_column(Integer, index=True)

@@ -56,6 +56,7 @@ file_workflow_association_table = Table(
     BaseModel.metadata,
     Column("file_id", ForeignKey("file.id"), primary_key=True),
     Column("workflow_id", ForeignKey("workflow.id"), primary_key=True),
+    Index("ix_file_workflow_association_table_workflow_id", "workflow_id"),
 )
 
 # Many to many relationship for File and Task, where a File can be an input to many
@@ -65,6 +66,7 @@ file_task_input_association_table = Table(
     BaseModel.metadata,
     Column("task_id", ForeignKey("task.id"), primary_key=True),
     Column("file_id", ForeignKey("file.id"), primary_key=True),
+    Index("ix_file_task_input_association_file_id", "file_id"),
 )
 
 
@@ -103,6 +105,9 @@ class File(BaseModel):
             postgresql_where=text("NOT is_deleted"),
             sqlite_where=text("NOT is_deleted"),
         ),
+        Index("ix_file_task_output_id", "task_output_id"),
+        Index("ix_file_uuid", "uuid"),
+        Index("ix_file_source_file_id", "source_file_id"),
     )
 
     display_name: Mapped[Optional[str]] = mapped_column(UnicodeText, index=True)
@@ -128,7 +133,9 @@ class File(BaseModel):
     # stored. The name is used to lookup the storage provider configuration, which contains the
     # mount point. There is always a default storage provider, which is used if no other provider
     # is specified.
-    storage_provider: Mapped[str] = mapped_column(UnicodeText, index=True, nullable=True)
+    storage_provider: Mapped[str] = mapped_column(
+        UnicodeText, index=True, nullable=True
+    )
     storage_key: Mapped[Optional[str]] = mapped_column(UnicodeText, index=True)
 
     # Relationships
@@ -209,7 +216,9 @@ class File(BaseModel):
             ValueError: If no storage provider is configured or no storage key is set for the file.
         """
         full_path = None
-        storage_provider_configs = config.get("server", {}).get("storage", {}).get("providers", {})
+        storage_provider_configs = (
+            config.get("server", {}).get("storage", {}).get("providers", {})
+        )
 
         # If the file is stored in a different storage provider than the current folder, use that
         # provider to get the path. The storage_key must be set in this case. This allows files to
@@ -278,6 +287,8 @@ class FileSummary(BaseModel):
         feedbacks (List[FileSummaryFeedback]): The feedbacks on the summary.
     """
 
+    __table_args__ = (Index("ix_filesummary_file_id", "file_id"),)
+
     summary: Mapped[str] = mapped_column(UnicodeText, index=False)
     runtime: Mapped[Optional[float]] = mapped_column(index=True)
     status_short: Mapped[Optional[str]] = mapped_column(UnicodeText, index=True)
@@ -329,13 +340,21 @@ class FileReport(BaseModel):
         markdown (str): The markdown content of the report.
     """
 
+    __table_args__ = (
+        Index("ix_filereport_task_id", "task_id"),
+        Index("ix_filereport_file_id", "file_id"),
+        Index("ix_filereport_content_file_id", "content_file_id"),
+    )
+
     summary: Mapped[str] = mapped_column(UnicodeText, index=False)
     priority: Mapped[int] = mapped_column(Integer, index=True)
     markdown: Mapped[str] = mapped_column(UnicodeText, index=False)
 
     # The file that this report is about.
     file_id: Mapped[int] = mapped_column(ForeignKey("file.id"))
-    file: Mapped["File"] = relationship(back_populates="reports", foreign_keys=[file_id])
+    file: Mapped["File"] = relationship(
+        back_populates="reports", foreign_keys=[file_id]
+    )
 
     # The task that created this report.
     task_id: Mapped[Optional[int]] = mapped_column(ForeignKey("task.id"))
@@ -364,6 +383,8 @@ class FileChat(BaseModel):
         file_id (int): The ID of the file associated with the chat.
         messages (List[FileChatMessage]): The messages in the chat.
     """
+
+    __table_args__ = (Index("ix_filechat_file_id", "file_id"),)
 
     title: Mapped[Optional[str]] = mapped_column(UnicodeText, index=True)
     system_instructions: Mapped[str] = mapped_column(UnicodeText, index=False)
@@ -505,7 +526,9 @@ class FileChatMessageFeedback(BaseModel, FeedbackMixin):
 
     # Relationships
     file_chat_message_id: Mapped[int] = mapped_column(ForeignKey("filechatmessage.id"))
-    file_chat_message: Mapped["FileChatMessage"] = relationship(back_populates="feedbacks")
+    file_chat_message: Mapped["FileChatMessage"] = relationship(
+        back_populates="feedbacks"
+    )
 
 
 class FileAnnotation(BaseModel):
@@ -610,7 +633,9 @@ class FileAnnotationReply(BaseModel):
         ),
     )
 
-    annotation_id: Mapped[int] = mapped_column(ForeignKey("fileannotation.id"), index=True)
+    annotation_id: Mapped[int] = mapped_column(
+        ForeignKey("fileannotation.id"), index=True
+    )
     annotation: Mapped["FileAnnotation"] = relationship(back_populates="replies")
 
     user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), index=True)
