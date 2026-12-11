@@ -105,13 +105,14 @@ def extract_full_file_path_task(
     telemetry.add_attribute_to_current_span("task_config", task_config)
     telemetry.add_attribute_to_current_span("workflow_id", workflow_id)
 
-    failed_paths: list[tuple[str, str]] = []
+    failed_paths: list[tuple[str, str, str]] = []
     for input_file in input_files:
         input_file_path = input_file.get("path")
         if not input_file_path:
             logger.error("No path for the input file.")
             continue
 
+        image_name = input_file.get("display_name") or os.path.basename(input_file_path)
         logger.info(f"Processing disk image: {input_file_path}")
         bd = BlockDevice(image_path=input_file_path, min_partition_size=1)
 
@@ -122,7 +123,7 @@ def extract_full_file_path_task(
             if not mountpoints:
                 logger.warning(f"No mountpoints found for {input_file_path}")
                 failed_paths.extend(
-                    (requested_path, "no mountpoints found")
+                    (image_name, requested_path, "no mountpoints found")
                     for requested_path in file_paths
                 )
                 continue
@@ -131,7 +132,8 @@ def extract_full_file_path_task(
                 # requested_path might be absolute (e.g. /etc/ssh/sshd_config)
                 # Make sure it's parsed relative to mountpoint.
                 clean_path = requested_path.lstrip(os.path.sep)
-                found = False
+                handled = False
+                skip_reason: str | None = None
 
                 for mountpoint in mountpoints:
                     # Verify path and make sure no path traversal is possible. The requested path must be within the mountpoint.
@@ -152,7 +154,7 @@ def extract_full_file_path_task(
                         logger.warning(
                             f"Skipping symlink {requested_path} in {mountpoint}"
                         )
-                        found = True
+                        skip_reason = "symlink skipped"
                         continue
 
                     real_full_path = os.path.realpath(full_path)
@@ -164,11 +166,11 @@ def extract_full_file_path_task(
                         logger.warning(
                             f"Skipping path resolving outside mountpoint {mountpoint}: {requested_path}"
                         )
-                        found = True
+                        skip_reason = "resolves outside mountpoint"
                         continue
 
                     if os.path.exists(full_path) and os.path.isfile(full_path):
-                        found = True
+                        handled = True
                         logger.info(f"Extracting {requested_path} from {mountpoint}")
 
                         output_file = create_output_file(
@@ -186,15 +188,17 @@ def extract_full_file_path_task(
                             output_files.append(output_file.to_dict())
                         except Exception as e:
                             failed_paths.append(
-                                (requested_path, f"copy failed: {e}")
+                                (image_name, requested_path, f"copy failed: {e}")
                             )
                             logger.error(
                                 f"Error copying file {full_path} to {output_file.path}: {e}"
                             )
                             continue
 
-                if not found:
-                    failed_paths.append((requested_path, "not found"))
+                if not handled:
+                    failed_paths.append(
+                        (image_name, requested_path, skip_reason or "not found")
+                    )
 
         finally:
             logger.info(f"Unmounting {input_file_path}")
@@ -207,17 +211,15 @@ def extract_full_file_path_task(
         report.priority = Priority.MEDIUM
         section = report.add_section()
         section.add_header("Files not extracted")
-        table = MarkdownTable(["path", "reason"])
-        for requested_path, reason in failed_paths:
-            table.add_row([requested_path, reason])
+        table = MarkdownTable(["image", "path", "reason"])
+        for image_name, requested_path, reason in failed_paths:
+            table.add_row([image_name, requested_path, reason])
         section.add_table(table)
         task_report = report.to_dict()
 
     logger.info(f"Done {TASK_NAME} for workflow {workflow_id}")
-    result = {
-        "output_files": output_files,
-        "workflow_id": workflow_id,
-    }
-    if task_report is not None:
-        result["task_report"] = task_report
-    return create_task_result(**result)
+    return create_task_result(
+        output_files=output_files,
+        workflow_id=workflow_id,
+        task_report=task_report,
+    )
