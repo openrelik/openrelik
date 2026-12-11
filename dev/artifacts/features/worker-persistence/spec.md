@@ -43,14 +43,14 @@ Implements idea.md.
 
 ## Tasks
 
-- [ ] T1: Scaffold `workers/persistence/` with `pyproject.toml`, `uv.lock`, `Dockerfile`, `openrelik.yaml`, `README.md`, `LICENSE`, `.python-version`, `.coveragerc`, and `.dockerignore` (R1).
-- [ ] T2: Implement core data models, `AnalysisTarget`, and path-traversal protection in `workers/persistence/src/utils/models.py` and OS/hostname detection in `workers/persistence/src/utils/os_detector.py`, with unit tests in `tests/test_models.py` and `tests/test_os_detector.py` (R2, R4, R10).
-- [ ] T3: Implement dual-input resolution and `BlockDevice` mount lifecycle in `workers/persistence/src/utils/target_resolver.py`, with unit tests in `tests/test_target_resolver.py` (R3, R10).
-- [ ] T4: Implement systemd (`linux_systemd.py`), cron/anacron (`linux_cron.py`), shell profile (`linux_shell_profiles.py`), and SSH (`linux_ssh.py`) parsers in `workers/persistence/src/utils/`, with unit tests in `tests/test_linux_systemd.py`, `tests/test_linux_cron.py`, `tests/test_linux_shell_profiles.py`, and `tests/test_linux_ssh.py` (R5, R10).
-- [ ] T5: Implement SysV init/`rc.local` (`linux_init.py`), dynamic linker preload (`linux_ld_preload.py`), sudoers/PAM (`linux_pam_sudoers.py`), and XDG autostart (`linux_autostart.py`) parsers in `workers/persistence/src/utils/`, with unit tests in `tests/test_linux_init.py`, `tests/test_linux_ld_preload.py`, `tests/test_linux_pam_sudoers.py`, and `tests/test_linux_autostart.py` (R5, R10).
-- [ ] T6: Implement cross-boundary correlation (`linux_cross_boundary.py`), risk scoring and deduplication (`scoring_engine.py`), and the Linux analysis orchestrator (`linux_analyzer.py`), with unit tests in `tests/test_linux_cross_boundary.py`, `tests/test_scoring_engine.py`, and `tests/test_linux_analyzer.py` (R6, R7, R8, R10).
-- [ ] T7: Implement JSON and Markdown report generation in `workers/persistence/src/utils/report_generator.py` and Celery app/task orchestration in `workers/persistence/src/app.py` and `workers/persistence/src/tasks.py`, with unit tests in `tests/test_report_generator.py` and `tests/test_tasks.py` (R1, R9, R10).
-- [ ] T8: Run `uv run pytest` and `uv run ruff check` in `workers/persistence/` to verify all unit tests and lint checks pass (R10).
+- [x] T1: Scaffold `workers/persistence/` with `pyproject.toml`, `uv.lock`, `Dockerfile`, `openrelik.yaml`, `README.md`, `LICENSE`, `.python-version`, `.coveragerc`, and `.dockerignore` (R1).
+- [x] T2: Implement core data models, `AnalysisTarget`, and path-traversal protection in `workers/persistence/src/utils/models.py` and OS/hostname detection in `workers/persistence/src/utils/os_detector.py`, with unit tests in `tests/test_models.py` and `tests/test_os_detector.py` (R2, R4, R10).
+- [x] T3: Implement dual-input resolution and `BlockDevice` mount lifecycle in `workers/persistence/src/utils/target_resolver.py`, with unit tests in `tests/test_target_resolver.py` (R3, R10).
+- [x] T4: Implement systemd (`linux_systemd.py`), cron/anacron (`linux_cron.py`), shell profile (`linux_shell_profiles.py`), and SSH (`linux_ssh.py`) parsers in `workers/persistence/src/utils/`, with unit tests in `tests/test_linux_systemd.py`, `tests/test_linux_cron.py`, `tests/test_linux_shell_profiles.py`, and `tests/test_linux_ssh.py` (R5, R10).
+- [x] T5: Implement SysV init/`rc.local` (`linux_init.py`), dynamic linker preload (`linux_ld_preload.py`), sudoers/PAM (`linux_pam_sudoers.py`), and XDG autostart (`linux_autostart.py`) parsers in `workers/persistence/src/utils/`, with unit tests in `tests/test_linux_init.py`, `tests/test_linux_ld_preload.py`, `tests/test_linux_pam_sudoers.py`, and `tests/test_linux_autostart.py` (R5, R10).
+- [x] T6: Implement cross-boundary correlation (`linux_cross_boundary.py`), risk scoring and deduplication (`scoring_engine.py`), and the Linux analysis orchestrator (`linux_analyzer.py`), with unit tests in `tests/test_linux_cross_boundary.py`, `tests/test_scoring_engine.py`, and `tests/test_linux_analyzer.py` (R6, R7, R8, R10).
+- [x] T7: Implement JSON and Markdown report generation in `workers/persistence/src/utils/report_generator.py` and Celery app/task orchestration in `workers/persistence/src/app.py` and `workers/persistence/src/tasks.py`, with unit tests in `tests/test_report_generator.py` and `tests/test_tasks.py` (R1, R9, R10).
+- [x] T8: Run `uv run pytest` and `uv run ruff check` in `workers/persistence/` to verify all unit tests and lint checks pass (R10).
 
 ## Tests
 
