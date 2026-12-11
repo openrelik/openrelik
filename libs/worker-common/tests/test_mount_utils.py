@@ -534,6 +534,22 @@ class Utils(unittest.TestCase):
             "Error running blkid on /dev/doesnotexist:  ",
         )
 
+    def test_MountNoPartitionsOrFs(self):
+        bd = mount_utils.BlockDevice("./test_data/image_without_partitions_or_fs.img")
+        bd.setup()
+        bd.mountroot = self.mountroot
+        with self.assertLogs(
+            "openrelik_worker_common.mount_utils", level="WARNING"
+        ) as cm:
+            mountpoints = bd.mount()
+        self.assertEqual(mountpoints, [])
+        self.assertEqual(bd.mountpoints, [])
+        self.assertTrue(
+            any("as fs type not available!" in entry for entry in cm.output)
+        )
+        self.assertFalse(any(entry.startswith("ERROR:") for entry in cm.output))
+        bd.umount()
+
     @patch.object(mount_utils.BlockDevice, "_is_important_partition")
     def test_ParsePartitionsEmpty(self, mock_important):
         mock_important.return_value = True
@@ -1054,6 +1070,133 @@ class TestBlockDeviceRedisLock(unittest.TestCase):
             self.assertFalse(renew_thread.is_alive())
             # Lock stays in Redis to expire via TTL since the device was not detached.
             self.assertIsNotNone(fake_redis.get("test_host-/dev/nbd0"))
+
+
+class TestBlockDeviceFsType(unittest.TestCase):
+    """Unit tests for blkid filesystem detection."""
+
+    @patch("openrelik_worker_common.mount_utils.os.path.exists", return_value=True)
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_GetFsTypeReturnsEmptyStringOnBlkidExitCode2(
+        self, mock_subprocess, _mock_exists
+    ):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="", returncode=2
+        )
+        bd = mount_utils.BlockDevice("/mock/empty.img")
+        with self.assertNoLogs(
+            "openrelik_worker_common.mount_utils", level="WARNING"
+        ):
+            self.assertEqual(bd._get_fstype("/dev/loop0"), "")
+
+    @patch("openrelik_worker_common.mount_utils.os.path.exists", return_value=False)
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_GetFsTypeRaisesOnBlkidExitCode2WhenDeviceMissing(
+        self, mock_subprocess, _mock_exists
+    ):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="", returncode=2
+        )
+        bd = mount_utils.BlockDevice("/mock/empty.img")
+        with self.assertLogs(
+            "openrelik_worker_common.mount_utils", level="ERROR"
+        ) as cm:
+            with self.assertRaises(RuntimeError) as ctx:
+                bd._get_fstype("/dev/doesnotexist")
+        self.assertEqual(
+            str(ctx.exception), "Error running blkid on /dev/doesnotexist:  "
+        )
+        self.assertTrue(any(entry.startswith("ERROR:") for entry in cm.output))
+
+    @patch("openrelik_worker_common.mount_utils.os.path.exists", return_value=True)
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_IsSupportedFsWarnsAndReturnsFalseOnBlkidExitCode2(
+        self, mock_subprocess, _mock_exists
+    ):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="", returncode=2
+        )
+        bd = mount_utils.BlockDevice("/mock/empty.img")
+        with self.assertLogs(
+            "openrelik_worker_common.mount_utils", level="WARNING"
+        ) as cm:
+            result = bd._is_supported_fs("/dev/loop0")
+        self.assertFalse(result)
+        self.assertEqual(
+            cm.output,
+            [
+                "WARNING:openrelik_worker_common.mount_utils:Ignoring partition /dev/loop0 as fs type not available!"
+            ],
+        )
+
+    @patch("openrelik_worker_common.mount_utils.os.path.exists", return_value=True)
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_GetFsTypeRaisesOnOtherBlkidErrors(self, mock_subprocess, _mock_exists):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="blkid usage error", returncode=4
+        )
+        bd = mount_utils.BlockDevice("/mock/empty.img")
+        with self.assertLogs(
+            "openrelik_worker_common.mount_utils", level="ERROR"
+        ) as cm:
+            with self.assertRaises(RuntimeError) as ctx:
+                bd._get_fstype("/dev/loop0")
+        self.assertIn("Error running blkid on /dev/loop0", str(ctx.exception))
+        self.assertTrue(any(entry.startswith("ERROR:") for entry in cm.output))
+
+    @patch("openrelik_worker_common.mount_utils.os.path.exists", return_value=True)
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_MountReturnsEmptyListWhenWholeDeviceHasNoFs(
+        self, mock_subprocess, _mock_exists
+    ):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="", returncode=2
+        )
+        bd = mount_utils.BlockDevice("/mock/empty.img")
+        bd.blkdevice = "/dev/loop0"
+        bd.partitions = []
+        with self.assertLogs(
+            "openrelik_worker_common.mount_utils", level="WARNING"
+        ) as cm:
+            mountpoints = bd.mount()
+        self.assertEqual(mountpoints, [])
+        self.assertEqual(bd.mountpoints, [])
+        self.assertFalse(any(entry.startswith("ERROR:") for entry in cm.output))
+
+    @patch("openrelik_worker_common.mount_utils.os.path.exists", return_value=True)
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_ParsePartitionsSkipsPartitionOnBlkidExitCode2(
+        self, mock_subprocess, _mock_exists
+    ):
+        mock_subprocess.side_effect = [
+            subprocess.CompletedProcess(args=[], stdout="", stderr="", returncode=2),
+            subprocess.CompletedProcess(
+                args=[], stdout="ext4\n", stderr="", returncode=0
+            ),
+        ]
+        bd = mount_utils.BlockDevice("/mock/mixed.img", min_partition_size=1)
+        bd.blkdeviceinfo = {
+            "blockdevices": [
+                {
+                    "name": "loop0",
+                    "children": [
+                        {"name": "loop0p1", "size": 1048576},
+                        {"name": "loop0p2", "size": 1048576},
+                    ],
+                }
+            ]
+        }
+        with self.assertLogs(
+            "openrelik_worker_common.mount_utils", level="WARNING"
+        ) as cm:
+            partitions = bd._parse_partitions()
+        self.assertEqual(partitions, ["/dev/loop0p2"])
+        self.assertEqual(
+            cm.output,
+            [
+                "WARNING:openrelik_worker_common.mount_utils:Ignoring partition /dev/loop0p1 as fs type not available!"
+            ],
+        )
 
 
 if __name__ == "__main__":
