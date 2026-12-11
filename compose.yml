@@ -466,6 +466,7 @@ services:
   worker-extraction:
     <<: *worker
     profiles: [workers, extraction]
+    privileged: true
     build:
       context: ./workers/extraction
       dockerfile: Dockerfile
@@ -478,6 +479,7 @@ services:
     volumes:
       - ./.dev-local/data:/usr/share/openrelik/data
       - ./workers/extraction/src:/openrelik/src:ro
+      - /dev:/dev
       - *lib-common
       - *lib-ai-common
       - *lib-worker-common
