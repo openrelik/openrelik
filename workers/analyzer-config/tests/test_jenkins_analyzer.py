@@ -74,6 +74,20 @@ class JenkinsTest(unittest.TestCase):
         self.assertEqual(result.priority, Priority.CRITICAL)
         self.assertEqual(result.summary, jenkins_config_summary_expected)
         self.assertEqual(result.to_markdown(), jenkins_config_report_expected)
+        self.assertEqual(bruteforce.call_args.kwargs["timeout"], 300)
+
+    @patch("src.analyzers.jenkins_analyzer.bruteforce_password_hashes")
+    def test_analyze_config_skips_bruteforce_without_credentials(self, bruteforce):
+        """Skip hashcat when config.xml contains no credentials."""
+        config = "<version>2.440</version>"
+        input_file = {"path": "/dummy/path"}
+
+        with patch("builtins.open", mock_open(read_data=config)):
+            result = analyze_config(input_file, {})
+
+        bruteforce.assert_not_called()
+        self.assertEqual(result.priority, Priority.MEDIUM)
+        self.assertIn("2.440", result.summary)
 
 
 if __name__ == "__main__":
