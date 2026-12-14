@@ -151,6 +151,10 @@ describe('FolderTable', () => {
     // Checkbox + 5 columns (name, size, type, owner, modified) + actions = 7
     expect(ths).toHaveLength(7)
     expect(ths[1]?.attributes('aria-sort')).toBe('ascending')
+    expect(ths[4]?.classes()).toContain('text-center')
+    expect(wrapper.get('tr[data-row="0"] [role="img"]').element.closest('td')?.className).toContain(
+      'text-center',
+    )
 
     // Click name sort button and size sort button
     const nameSortBtn = ths[1]!.get('button')
@@ -188,6 +192,7 @@ describe('FolderTable', () => {
     })
     expect(wrapper.find('input[aria-label="Filter by name"]').exists()).toBe(false)
     expect(wrapper.findAll('thead th button')).toHaveLength(0)
+    expect(wrapper.findAll('thead th')[4]?.classes()).toContain('text-center')
     expect(wrapper.text()).toContain('Items')
     expect(wrapper.text()).toContain('ir-2024/007')
     const rootRows = wrapper.findAll('tbody tr')
@@ -498,6 +503,12 @@ describe('FolderTable', () => {
 
     expect(wrapper.get('div').classes()).toContain('ring-brand')
     expect(wrapper.text()).toContain('and 2 more files uploading')
+    expect(
+      wrapper
+        .get('button[aria-label="Cancel upload of u-0.bin"]')
+        .element.closest('tr')
+        ?.querySelectorAll('td')[4]?.className,
+    ).toContain('text-center')
     expect(wrapper.text()).toContain('creating…')
     expect(wrapper.text()).toContain('saving…')
     expect(wrapper.text()).toContain('deleting…')

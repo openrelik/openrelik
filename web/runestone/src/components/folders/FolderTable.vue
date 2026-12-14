@@ -486,13 +486,13 @@ const WORKFLOW_SAYS: Record<WorkflowState, string> = {
   failed: 'failed',
 }
 
-type Column = { key: SortKey | 'case' | 'items'; label: string; align?: 'right' }
+type Column = { key: SortKey | 'case' | 'items'; label: string; align?: 'right' | 'center' }
 
 const COLUMNS: Column[] = [
   { key: 'name', label: 'Name' },
   { key: 'size', label: 'Size', align: 'right' },
   { key: 'type', label: 'Type' },
-  { key: 'owner', label: 'Owner' },
+  { key: 'owner', label: 'Owner', align: 'center' },
   { key: 'modified', label: 'Modified (UTC)' },
 ]
 /**
@@ -504,7 +504,7 @@ const ROOT_COLUMNS: Column[] = [
   { key: 'name', label: 'Name' },
   { key: 'case', label: 'Case' },
   { key: 'items', label: 'Items', align: 'right' },
-  { key: 'owner', label: 'Owner' },
+  { key: 'owner', label: 'Owner', align: 'center' },
   { key: 'modified', label: 'Modified (UTC)' },
 ]
 const columns = computed(() => (props.atRoot ? ROOT_COLUMNS : COLUMNS))
@@ -556,7 +556,10 @@ const columns = computed(() => (props.atRoot ? ROOT_COLUMNS : COLUMNS))
             v-for="column in columns"
             :key="column.key"
             class="px-2 font-normal"
-            :class="{ 'text-right': column.align === 'right' }"
+            :class="{
+              'text-right': column.align === 'right',
+              'text-center': column.align === 'center',
+            }"
             :aria-sort="
               sortable && sort.key === column.key
                 ? sort.dir === 1
@@ -966,7 +969,7 @@ const columns = computed(() => (props.atRoot ? ROOT_COLUMNS : COLUMNS))
               <template v-else>{{ typeOf(row) }}</template>
             </td>
           </template>
-          <td class="px-2">
+          <td class="px-2 text-center">
             <UserAvatar
               :name="row.owner"
               :username="row.ownerUsername"

@@ -21,8 +21,9 @@ import { useId } from 'vue'
  *
  * Dark mode renders a single-ink monochrome SVG silhouette (`text-ink`) with
  * transparent orbital cutouts so it sits cleanly on dark chrome without color
- * glare or photo-negative inversion. Light mode keeps the original
- * `/logo-light-round.png` asset untouched.
+ * glare or photo-negative inversion. Its `0 0 40 40` viewBox gives the
+ * emblem the same 78% (`312/400`) footprint as `/logo-light-round.png`, which
+ * light mode keeps untouched.
  */
 const maskId = `brand-orbit-mask-${useId()}`
 </script>
@@ -30,7 +31,7 @@ const maskId = `brand-orbit-mask-${useId()}`
 <template>
   <span class="inline-flex shrink-0 items-center justify-center">
     <svg
-      viewBox="2 2 36 36"
+      viewBox="0 0 40 40"
       fill="none"
       aria-hidden="true"
       class="size-full text-ink [[data-theme='light']_&]:hidden"
