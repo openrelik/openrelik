@@ -14,6 +14,7 @@
 
 import contextlib
 import gc
+import os
 import sys
 import threading
 import time
@@ -53,9 +54,16 @@ class Utils(unittest.TestCase):
         if Path(path).resolve().is_file():
             raise AssertionError(f"File exists: {path}")
 
-    def test_BlkInfo(self):
-        bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
+    def _setup_device(self, image_path):
+        bd = mount_utils.BlockDevice(image_path)
         bd.setup()
+        self.addCleanup(bd.umount)
+        return bd
+
+    def test_BlkInfo(self):
+        bd = self._setup_device("./test_data/image_vfat.img")
+        self.assertRegex(bd.blkdevice, r"^/dev/loop\d+$")
+        rdev = os.stat(bd.blkdevice).st_rdev
         devices = bd.blkdeviceinfo["blockdevices"]
         self.assertEqual(len(devices), 1)
         dev = dict(devices[0])
@@ -65,8 +73,8 @@ class Utils(unittest.TestCase):
         self.assertEqual(
             dev,
             {
-                "name": "loop0",
-                "maj:min": "7:0",
+                "name": Path(bd.blkdevice).name,
+                "maj:min": f"{os.major(rdev)}:{os.minor(rdev)}",
                 "rm": False,
                 "size": 1048576,
                 "ro": True,
@@ -95,13 +103,11 @@ class Utils(unittest.TestCase):
         )
 
     def test_GetFsTypeVfat(self):
-        bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
-        bd.setup()
+        bd = self._setup_device("./test_data/image_vfat.img")
         self.assertEqual(bd._get_fstype(bd.blkdevice), "vfat")
 
     def test_GetFsTypeExt4MultiplePartitions(self):
-        bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
-        bd.setup()
+        bd = self._setup_device("./test_data/image_with_partitions.img")
         for partition in bd.partitions:
             t = bd._get_fstype(partition.strip())
             self.assertEqual(t, "ext4")
@@ -114,8 +120,7 @@ class Utils(unittest.TestCase):
         mock_redisclient.return_value = self.redis_client
         mock_get_hostname.return_value = "random_host_name"
 
-        bd = mount_utils.BlockDevice("./test_data/image_with_partitions.qcow2")
-        bd.setup()
+        bd = self._setup_device("./test_data/image_with_partitions.qcow2")
         self.assertEqual(bd.blkdevice, "/dev/nbd0")
         self.assertIsNotNone(bd.redis_lock)
         self.assertEqual(bd.redis_lock.name, "random_host_name-/dev/nbd0")
@@ -123,8 +128,7 @@ class Utils(unittest.TestCase):
             bd.redis_client.get("random_host_name-/dev/nbd0"), bd.redis_lock.local.token
         )
 
-        bd2 = mount_utils.BlockDevice("./test_data/image_with_partitions.qcow2")
-        bd2.setup()
+        bd2 = self._setup_device("./test_data/image_with_partitions.qcow2")
         self.assertEqual(bd2.blkdevice, "/dev/nbd1")
         self.assertIsNotNone(bd2.redis_lock)
         self.assertEqual(bd2.redis_lock.name, "random_host_name-/dev/nbd1")
@@ -178,15 +182,9 @@ class Utils(unittest.TestCase):
         hostname = mount_utils.BlockDevice._get_hostname(None)
         self.assertEqual(hostname, "mynodename")
 
-    def test_NbdSetup(self):
-        bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
-        bd.setup()
-        self.assertEqual(bd.blkdevice, "/dev/loop0")
-
     def test_LoSetup(self):
-        bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
-        bd.setup()
-        self.assertEqual(bd.blkdevice, "/dev/loop0")
+        bd = self._setup_device("./test_data/image_vfat.img")
+        self.assertRegex(bd.blkdevice, r"^/dev/loop\d+$")
 
     def test_LoSetupFail(self):
         with self.assertRaises(RuntimeError) as e:
@@ -197,39 +195,32 @@ class Utils(unittest.TestCase):
         )
 
     def test_MountLVM2Member(self):
-        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
-        bd.setup()
+        bd = self._setup_device("./test_data/image_lvm2.img")
         bd.mountroot = self.mountroot
         # "LVM2_member" fstype is not in the list of partitions, see FR at
         # https://github.com/openrelik/openrelik-workers/issues/201
         # So nothing is mounted from this test image.
         bd.mount()
         self.assertEqual(bd.mountpoints, [])
-        bd.umount()
 
     def test_MountNoPartitions(self):
-        bd = mount_utils.BlockDevice("./test_data/image_without_partitions.img")
-        bd.setup()
+        bd = self._setup_device("./test_data/image_without_partitions.img")
         bd.mountroot = self.mountroot
         bd.mount()
 
         for folder in bd.mountpoints:
             self.assertFileExists(f"{folder}/testfile.txt")
-        bd.umount()
 
     @patch.object(mount_utils.BlockDevice, "_is_important_partition")
     def test_MountWithPartitions(self, mock_important):
         mock_important.return_value = True
 
-        bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
-        bd.setup()
+        bd = self._setup_device("./test_data/image_with_partitions.img")
         bd.mountroot = self.mountroot
         bd.mount()
 
         for folder in bd.mountpoints:
             self.assertFileExists(f"{folder}/testfile.txt")
-
-        bd.umount()
 
     @patch.object(mount_utils.BlockDevice, "_is_important_partition")
     @patch.object(mount_utils.BlockDevice, "_get_free_nbd_device")
@@ -237,15 +228,12 @@ class Utils(unittest.TestCase):
         mock_important.return_value = True
         mock_nbd.return_value = "/dev/nbd0"
 
-        bd = mount_utils.BlockDevice("./test_data/image_with_partitions.qcow2")
-        bd.setup()
+        bd = self._setup_device("./test_data/image_with_partitions.qcow2")
         bd.mountroot = self.mountroot
         bd.mount()
 
         for folder in bd.mountpoints:
             self.assertFileExists(f"{folder}/testfile.txt")
-
-        bd.umount()
 
     @patch("openrelik_worker_common.mount_utils.subprocess.run")
     @patch("openrelik_worker_common.mount_utils.pathlib.Path.exists")
@@ -493,37 +481,30 @@ class Utils(unittest.TestCase):
     def test_MountWithNonExistingPartition(self, mock_important):
         mock_important.return_value = True
 
-        bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
-        bd.setup()
+        bd = self._setup_device("./test_data/image_with_partitions.img")
         bd.mountroot = self.mountroot
 
+        missing_partition = f"{bd.blkdevice}p999"
         with self.assertRaises(RuntimeError) as e:
-            bd.mount(partition_name="/dev/loop0p999")
+            bd.mount(partition_name=missing_partition)
         self.assertEqual(
             str(e.exception),
-            "Error running mount: partition name /dev/loop0p999 not found",
+            f"Error running mount: partition name {missing_partition} not found",
         )
-
-        bd.umount()
 
     @patch.object(mount_utils.BlockDevice, "_is_important_partition")
     def test_MountWithNamedPartition(self, mock_important):
         mock_important.return_value = True
 
-        bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
-        bd.setup()
+        bd = self._setup_device("./test_data/image_with_partitions.img")
         bd.mountroot = self.mountroot
-        bd.mount(partition_name="/dev/loop0p1")
+        bd.mount(partition_name=f"{bd.blkdevice}p1")
 
         for folder in bd.mountpoints:
             self.assertFileExists(f"{folder}/testfile.txt")
 
-        bd.umount()
-
     def test_MountNothingTodo(self):
         bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
-        bd.setup()
-
         bd.blkdevice = "/dev/doesnotexist"
         bd.partitions = ""
 
@@ -538,17 +519,18 @@ class Utils(unittest.TestCase):
     def test_ParsePartitionsEmpty(self, mock_important):
         mock_important.return_value = True
 
-        bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
-        bd.setup()
+        bd = self._setup_device("./test_data/image_vfat.img")
         self.assertEqual(bd.partitions, [])
 
     @patch.object(mount_utils.BlockDevice, "_is_important_partition")
     def test_ParsePartitions(self, mock_important):
         mock_important.return_value = True
 
-        bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
-        bd.setup()
-        self.assertEqual(bd.partitions, ["/dev/loop0p1", "/dev/loop0p2"])
+        bd = self._setup_device("./test_data/image_with_partitions.img")
+        self.assertRegex(bd.blkdevice, r"^/dev/loop\d+$")
+        self.assertEqual(
+            bd.partitions, [f"{bd.blkdevice}p1", f"{bd.blkdevice}p2"]
+        )
 
     @patch("openrelik_worker_common.mount_utils.subprocess.run")
     def test_DetachDevice(self, mock_subprocess):
@@ -565,8 +547,7 @@ class Utils(unittest.TestCase):
         )
 
     def test_Umount(self):
-        bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
-        bd.setup()
+        bd = self._setup_device("./test_data/image_vfat.img")
         bd.mountroot = self.mountroot
         bd.mount()
         mountpoints = bd.mountpoints.copy()
@@ -594,7 +575,6 @@ class Utils(unittest.TestCase):
     @patch.object(mount_utils.BlockDevice, "_get_fstype")
     def test_IsImportantPartition(self, mock_fstype):
         bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
-        bd.setup()
         partition = {"name": "loop0p1", "size": 1000000000}
 
         mock_fstype.return_value = "ext4"
@@ -686,19 +666,6 @@ class Utils(unittest.TestCase):
                 [
                     "WARNING:openrelik_worker_common.mount_utils:Ignoring partition /dev/test_partition_name as fs type not available!"
                 ],
-            )
-
-    def tearDown(self):
-        # Cleanup any left over loop/nbd devices
-        losetup_command = ["sudo", "losetup", "-D"]
-        subprocess.run(losetup_command, capture_output=False, check=False)
-        for dnr in range(11):
-            nbd_command = ["sudo", "qemu-nbd", "-d", f"/dev/nbd{dnr}"]
-            subprocess.run(
-                nbd_command,
-                capture_output=False,
-                check=False,
-                stdout=subprocess.DEVNULL,
             )
 
     @classmethod
