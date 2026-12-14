@@ -106,7 +106,13 @@ class TestChromeCredsAnalyser(unittest.TestCase):
         self.assertTrue("output_files" in decoded_result)
         self.assertTrue("task_report" in decoded_result)
         self.assertEqual(len(decoded_result["output_files"]), 1)
-        self.assertEqual(len(decoded_result["task_report"]), 1)
+        self.assertIsInstance(decoded_result["task_report"], dict)
+        self.assertEqual(
+            decoded_result["task_report"]["summary"],
+            "1 saved credentials found in Chrome Login Data",
+        )
+        self.assertEqual(decoded_result["task_report"]["priority"], Priority.MEDIUM)
+        self.assertIn("http://test.com", decoded_result["task_report"]["content"])
 
         # Clean up
         if os.path.exists(mock_output_file.path):

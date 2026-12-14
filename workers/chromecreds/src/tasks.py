@@ -79,7 +79,7 @@ def command(
     for key in extracted_creds:
       extracted_creds[key] = list(set(extracted_creds[key]))
 
-    task_report = [generate_report(extracted_creds).to_dict()]
+    task_report = generate_report(extracted_creds).to_dict()
 
     return create_task_result(
         output_files=output_files,
