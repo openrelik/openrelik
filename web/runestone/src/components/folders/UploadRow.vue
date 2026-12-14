@@ -94,7 +94,7 @@ const failed = computed(() => props.upload.status === 'failed')
       <template v-else>{{ upload.file.type || 'file:generic' }}</template>
     </td>
 
-    <td class="px-2">
+    <td class="px-2 text-center">
       <UserAvatar
         v-if="owner"
         :name="owner.display_name || owner.username"

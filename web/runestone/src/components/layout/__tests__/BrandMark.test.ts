@@ -25,6 +25,7 @@ describe('BrandMark', () => {
     const wrapper = mount(BrandMark)
     const svg = wrapper.get('svg')
     expect(svg.attributes('aria-hidden')).toBe('true')
+    expect(svg.attributes('viewBox')).toBe('0 0 40 40')
     const maskId = svg.get('mask').attributes('id')
     expect(maskId).toBeTruthy()
     expect(svg.get('circle[mask]').attributes('mask')).toBe(`url(#${maskId})`)
