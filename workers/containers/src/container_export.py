@@ -407,6 +407,7 @@ def container_export(
             workflow_id=workflow_id,
         )
 
+    task_config = task_config or {}
     container_ids: list[str] = []
     container_ids_str: str = task_config.get("container_id", "")
     if container_ids_str:

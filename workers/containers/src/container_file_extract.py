@@ -328,37 +328,45 @@ def run_container_file_extraction(
         os.mkdir(container_mount_dir)
         logger.debug("Created container mount directory %s", container_mount_dir)
 
-        ret_container_mount_dir: str | None = mount_container(
-            container_id, disk_mountpoint, container_mount_dir
-        )
-        if not ret_container_mount_dir or ret_container_mount_dir != container_mount_dir:
-            logger.error(
-                "Mounting container %s - Returned container mountpoint is null or does not exist",
+        try:
+            ret_container_mount_dir: str | None = mount_container(
+                container_id, disk_mountpoint, container_mount_dir
+            )
+            if (
+                not ret_container_mount_dir
+                or ret_container_mount_dir != container_mount_dir
+            ):
+                logger.error(
+                    "Mounting container %s - Returned container mountpoint is null or does not exist",
+                    container_id,
+                )
+                continue
+
+            # Container is mounted successfully. Next step is to extract the specified files or directories
+            container_output_files: list[dict[str, Any]] = _extract_file_and_directory(
+                output_path, container_mount_dir, file_paths
+            )
+            if not container_output_files:
+                logger.debug("No files extracted from container %s", container_id)
+                continue
+
+            logger.debug(
+                "Extracted %d files from container %s",
+                len(container_output_files),
                 container_id,
             )
-
+            file_extraction_output_files.extend(container_output_files)
+        finally:
+            # Always unmount and clean temp directory when unmounted
             unmount_container(container_id, container_mount_dir)
-            continue
-
-        # Container is mounted successfully. Next step is to extract the specified files or directories
-        container_output_files: list[dict[str, Any]] = _extract_file_and_directory(
-            output_path, container_mount_dir, file_paths
-        )
-        if not container_output_files:
-            logger.debug("No files extracted from container %s", container_id)
-            continue
-
-        logger.debug(
-            "Extracted %d files from container %s",
-            len(container_output_files),
-            container_id,
-        )
-        file_extraction_output_files.extend(container_output_files)
-
-        # Unmount and clean temp directory
-        unmount_container(container_id, container_mount_dir)
-        shutil.rmtree(container_mount_dir)
-        logger.debug("Removed container mount directory %s", container_mount_dir)
+            if not os.path.ismount(container_mount_dir):
+                shutil.rmtree(container_mount_dir)
+                logger.debug("Removed container mount directory %s", container_mount_dir)
+            else:
+                logger.error(
+                    "Skipping removal of %s because it is still mounted",
+                    container_mount_dir,
+                )
 
     return file_extraction_output_files
 
