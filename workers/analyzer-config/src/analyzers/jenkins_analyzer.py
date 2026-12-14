@@ -40,7 +40,7 @@ def analyze_config(input_file: dict, task_config: dict) -> Report:
     extracted_credentials = _extract_jenkins_credentials(config)
     credentials.extend(extracted_credentials)
 
-    return analyze_jenkins(version, credentials, timeout=None)
+    return analyze_jenkins(version, credentials)
 
 
 def _extract_jenkins_version(config):
@@ -103,14 +103,16 @@ def analyze_jenkins(version, credentials, timeout=300):
     credentials_registry = {hash: username for username, hash in credentials}
 
     # "3200" is "bcrypt $2*$, Blowfish (Unix)"
-    weak_passwords = bruteforce_password_hashes(
-        credentials_registry.keys(),
-        tmp_dir=None,
-        password_list_file_path="/openrelik/password.lst",
-        password_rules_file_path="/openrelik/openrelik-password-cracking.rules",
-        timeout=timeout,
-        extra_args="-m 3200",
-    )
+    weak_passwords = []
+    if credentials_registry:
+        weak_passwords = bruteforce_password_hashes(
+            credentials_registry.keys(),
+            tmp_dir=None,
+            password_list_file_path="/openrelik/password.lst",
+            password_rules_file_path="/openrelik/openrelik-password-cracking.rules",
+            timeout=timeout,
+            extra_args="-m 3200",
+        )
 
     if not version:
         version = "Unknown"
