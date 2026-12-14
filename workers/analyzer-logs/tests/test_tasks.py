@@ -22,7 +22,7 @@ from unittest.mock import patch
 from fakeredis import TcpFakeServer
 from freezegun import freeze_time
 
-from src.tasks import run_ssh_analyzer
+from src.tasks import run_log_discovery, run_ssh_analyzer
 
 _INPUT_FILES = [
     {
@@ -178,3 +178,26 @@ class TestTasks:
         output_task_report_summary = output_dict.get("task_report").get("content")
         assert "### Evidence Parsing Notes" in output_task_report_summary
         assert "auth.log.missing does not exist" in output_task_report_summary
+
+    @patch("src.app.redis.Redis.from_url")
+    def test_run_ssh_analyzer_none_config(self, mock_redisclient):
+        """Passing task_config=None succeeds with default log_year."""
+        output = run_ssh_analyzer(
+            input_files=_INPUT_FILES_WITHOUT_SSH_EVENTS,
+            output_path="/tmp",
+            workflow_id="deadbeef",
+            task_config=None,
+        )
+        output_dict = json.loads(base64.b64decode(output))
+        assert "No SSH authentication events" in output_dict["task_report"]["content"]
+
+    def test_run_log_discovery_none_config(self, tmp_path):
+        """Passing task_config=None uses default threshold."""
+        output = run_log_discovery(
+            input_files=[],
+            output_path=str(tmp_path),
+            workflow_id="deadbeef",
+            task_config=None,
+        )
+        output_dict = json.loads(base64.b64decode(output))
+        assert output_dict["output_files"] == []

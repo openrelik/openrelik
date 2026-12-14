@@ -90,6 +90,7 @@ def run_ssh_analyzer(
     task_report = Report("SSH log analyzer report")
     summary_section = task_report.add_section()
 
+    task_config = task_config or {}
     try:
         log_year = int(task_config.get("log_year"))
     except (TypeError, ValueError):
@@ -173,6 +174,7 @@ def run_log_discovery(
     logger.info(f"Starting {TASK_NAME_DISCOVERY} for workflow {workflow_id}")
 
     input_files = get_input_files(pipe_result, input_files or [])
+    task_config = task_config or {}
     threshold = float(task_config.get("threshold") or 0.15)
 
     analyzer = LogDiscoveryAnalyzer(threshold=threshold)
