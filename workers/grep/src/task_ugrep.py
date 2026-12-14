@@ -172,7 +172,7 @@ def prepare_base_command(task_config):
         base_command.append("--decompress")
  
     # Pattern options
-    if task_config.get("invert-match"):
+    if task_config.get("invert_match"):
         base_command.append("--invert-match")
     base_command.append(task_config.get("pattern"))
 
