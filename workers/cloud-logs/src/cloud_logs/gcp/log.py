@@ -329,6 +329,7 @@ class GoogleCloudLog:
 
     def process_log_entry(self, log_line: str) -> Dict[str, Any] | None:
         """Process Google Cloud audit log entry."""
+        self._log_record = {}
         if not log_line:
             return None
 

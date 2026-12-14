@@ -83,3 +83,24 @@ def test_command_success():
 
     assert "sample_gcp_log_output.jsonl" in display_names
     assert "sample_gcp_log_report.md" in display_names
+
+
+def test_command_none_task_config():
+    """Passing task_config=None succeeds with default request/response fields."""
+    input_files = [
+        {
+            "display_name": "sample_gcp_log.jsonl",
+            "path": "./test_data/sample_gcp_log.jsonl",
+        }
+    ]
+    with tempfile.TemporaryDirectory() as output_path:
+        result = command(
+            pipe_result=None,
+            input_files=input_files,
+            output_path=output_path,
+            workflow_id="test_workflow_id",
+            task_config=None,
+        )
+
+    json_result = json.loads(base64.b64decode(result))
+    assert len(json_result["output_files"]) == 2
