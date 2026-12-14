@@ -207,14 +207,12 @@ def test_command_env_variable_and_dir_rules(tmp_path):
 def test_command_no_path_in_input(tmp_path):
     """Test when input_file lacks a 'path'."""
     all_yara = _mock_output_file(tmp_path / "all.yara")
-    fraken_output = _mock_output_file(tmp_path / "fraken_out.jsonl")
-    fraken_stderr = _mock_output_file(tmp_path / "fraken_stderr.log")
 
     with (
         patch.dict(os.environ, {}, clear=True),
         patch(
             "src.tasks.create_output_file",
-            side_effect=[all_yara, fraken_output, fraken_stderr],
+            side_effect=[all_yara],
         ),
         patch.object(command, "send_event"),
     ):
@@ -227,14 +225,13 @@ def test_command_no_path_in_input(tmp_path):
             )
 
 
-def test_command_runtime_error_and_no_mountpoints(tmp_path):
-    """Test catching RuntimeError and when no mountpoints are returned."""
+def test_command_no_mountpoints_warns_and_reports_skipped_input(tmp_path):
+    """Test that disk images with no mountpoints warn and return a task report instead of failing."""
     disk_file = tmp_path / "disk.img"
     disk_file.write_text("disk")
 
     all_yara = _mock_output_file(tmp_path / "all.yara")
-    fraken_output = _mock_output_file(tmp_path / "fraken_out.jsonl")
-    fraken_stderr = _mock_output_file(tmp_path / "fraken_stderr.log")
+    report_file = _mock_output_file(tmp_path / "yara-scan-report.md")
 
     mock_bd_instance = MagicMock()
     mock_bd_instance.mount.return_value = []
@@ -243,20 +240,173 @@ def test_command_runtime_error_and_no_mountpoints(tmp_path):
         patch.dict(os.environ, {}, clear=True),
         patch(
             "src.tasks.create_output_file",
-            side_effect=[all_yara, fraken_output, fraken_stderr],
+            side_effect=[all_yara, report_file],
         ),
+        patch("src.tasks.is_disk_image", return_value=True),
+        patch("src.tasks.BlockDevice", return_value=mock_bd_instance),
+        patch("src.tasks.subprocess.run") as mock_run,
+        patch("src.tasks.logger") as mock_logger,
+        patch.object(command, "send_event"),
+    ):
+        result = command.run(
+            None,
+            input_files=[{"path": str(disk_file), "display_name": "disk"}],
+            output_path=str(tmp_path),
+            task_config={"Manual Yara rules": "rule test {}", "mount_disk_images": True},
+        )
+
+    mock_bd_instance.umount.assert_called_once()
+    mock_run.assert_not_called()
+    assert any(
+        "No mountpoints returned for input file" in str(call)
+        for call in mock_logger.warning.call_args_list
+    )
+    mock_logger.error.assert_not_called()
+
+    decoded_result = json.loads(base64.b64decode(result).decode("utf-8"))
+    assert decoded_result["output_files"] == [report_file.to_dict.return_value]
+    assert decoded_result["task_files"] == []
+    assert decoded_result["command"] == ""
+    task_report = decoded_result["task_report"]
+    assert task_report["summary"] == "0 Yara match(es) found. 1 input(s) skipped."
+    assert "Skipped inputs" in task_report["content"]
+    assert "disk" in task_report["content"]
+    assert "No mountpoints returned for input file." in task_report["content"]
+
+    with open(report_file.path, encoding="utf-8") as fh:
+        report_content = fh.read()
+    assert "Skipped inputs" in report_content
+    assert "disk" in report_content
+    assert "No mountpoints returned for input file." in report_content
+
+
+def test_command_no_mountpoints_skips_disk_and_scans_other_inputs(tmp_path):
+    """Test that an unmountable/empty disk image logs warning, is reported skipped, and other inputs still scan."""
+    disk_file = tmp_path / "empty.img"
+    disk_file.write_text("empty")
+    regular_file = tmp_path / "input.txt"
+    regular_file.write_text("test")
+
+    all_yara = _mock_output_file(tmp_path / "all.yara")
+    fraken_output = _mock_output_file(tmp_path / "fraken_out.jsonl")
+    fraken_stderr = _mock_output_file(tmp_path / "fraken_stderr.log")
+    report_file = _mock_output_file(tmp_path / "yara-scan-report.md")
+
+    events = []
+    mock_bd_instance = MagicMock()
+    mock_bd_instance.mount.return_value = []
+    mock_bd_instance.umount.side_effect = lambda: events.append("umount")
+
+    def _run_fraken(*_args, **_kwargs):
+        events.append("fraken")
+        return SimpleNamespace(returncode=0)
+
+    def _is_disk_image(input_file):
+        return input_file["path"] == str(disk_file)
+
+    with (
+        patch.dict(os.environ, {}, clear=True),
+        patch(
+            "src.tasks.create_output_file",
+            side_effect=[all_yara, fraken_output, fraken_stderr, report_file],
+        ),
+        patch("src.tasks.is_disk_image", side_effect=_is_disk_image),
+        patch("src.tasks.BlockDevice", return_value=mock_bd_instance),
+        patch("src.tasks.subprocess.run", side_effect=_run_fraken) as mock_run,
+        patch("src.tasks.logger") as mock_logger,
+        patch.object(command, "send_event"),
+    ):
+        result = command.run(
+            None,
+            input_files=[
+                {"path": str(disk_file), "display_name": disk_file.name},
+                {"path": str(regular_file), "display_name": regular_file.name},
+            ],
+            output_path=str(tmp_path),
+            task_config={"Manual Yara rules": "rule test {}", "mount_disk_images": True},
+        )
+
+    mock_bd_instance.umount.assert_called_once()
+    assert events == ["umount", "fraken"]
+    assert mock_run.call_args.args[0] == [
+        "fraken",
+        "--folder",
+        str(regular_file),
+        str(all_yara.path),
+    ]
+    assert any(
+        "No mountpoints returned for input file" in str(call)
+        for call in mock_logger.warning.call_args_list
+    )
+    mock_logger.error.assert_not_called()
+
+    decoded_result = json.loads(base64.b64decode(result).decode("utf-8"))
+    task_report = decoded_result["task_report"]
+    assert "1 input(s) skipped" in task_report["summary"]
+    assert disk_file.name in task_report["content"]
+    assert "No mountpoints returned for input file." in task_report["content"]
+
+
+def test_command_mount_runtime_error_still_fails(tmp_path):
+    """Test that a real mount RuntimeError still fails when no scan targets are produced."""
+    disk_file = tmp_path / "disk.qcow2"
+    disk_file.write_text("bad qcow2")
+
+    all_yara = _mock_output_file(tmp_path / "all.yara")
+
+    mock_bd_instance = MagicMock()
+    mock_bd_instance.setup.side_effect = RuntimeError("qemu-nbd failed")
+
+    with (
+        patch.dict(os.environ, {}, clear=True),
+        patch("src.tasks.create_output_file", side_effect=[all_yara]),
         patch("src.tasks.is_disk_image", return_value=True),
         patch("src.tasks.BlockDevice", return_value=mock_bd_instance),
         patch.object(command, "send_event"),
     ):
-        with pytest.raises(RuntimeError, match="No mountpoints returned for input file"):
+        with pytest.raises(RuntimeError, match="qemu-nbd failed"):
             command.run(
                 None,
-                input_files=[{"path": str(disk_file), "display_name": "disk"}],
+                input_files=[{"path": str(disk_file), "display_name": disk_file.name}],
                 output_path=str(tmp_path),
                 task_config={"Manual Yara rules": "rule test {}", "mount_disk_images": True},
             )
-        mock_bd_instance.umount.assert_called_once()
+    mock_bd_instance.umount.assert_called_once()
+
+
+def test_command_mount_runtime_error_not_masked_by_empty_disk(tmp_path):
+    """Test that a real mount RuntimeError is not masked when followed by an empty disk image."""
+    bad_disk = tmp_path / "bad.qcow2"
+    bad_disk.write_text("bad qcow2")
+    empty_disk = tmp_path / "empty.img"
+    empty_disk.write_text("empty")
+
+    all_yara = _mock_output_file(tmp_path / "all.yara")
+
+    bad_bd = MagicMock()
+    bad_bd.setup.side_effect = RuntimeError("qemu-nbd failed")
+    empty_bd = MagicMock()
+    empty_bd.mount.return_value = []
+
+    with (
+        patch.dict(os.environ, {}, clear=True),
+        patch("src.tasks.create_output_file", side_effect=[all_yara]),
+        patch("src.tasks.is_disk_image", return_value=True),
+        patch("src.tasks.BlockDevice", side_effect=[bad_bd, empty_bd]),
+        patch.object(command, "send_event"),
+    ):
+        with pytest.raises(RuntimeError, match="qemu-nbd failed"):
+            command.run(
+                None,
+                input_files=[
+                    {"path": str(bad_disk), "display_name": bad_disk.name},
+                    {"path": str(empty_disk), "display_name": empty_disk.name},
+                ],
+                output_path=str(tmp_path),
+                task_config={"Manual Yara rules": "rule test {}", "mount_disk_images": True},
+            )
+    bad_bd.umount.assert_called_once()
+    empty_bd.umount.assert_called_once()
 
 
 def _mock_output_file(path):
@@ -433,12 +583,10 @@ def test_command_rejects_disk_image_without_mount_disk_images(tmp_path):
     input_file.write_text("disk")
 
     all_yara = _mock_output_file(tmp_path / "all.yara")
-    fraken_output = _mock_output_file(tmp_path / "fraken_out.jsonl")
-    fraken_stderr = _mock_output_file(tmp_path / "fraken_stderr.log")
 
     with patch.dict(os.environ, {}, clear=True), patch(
         "src.tasks.create_output_file",
-        side_effect=[all_yara, fraken_output, fraken_stderr],
+        side_effect=[all_yara],
     ), patch("src.tasks.is_disk_image", return_value=True), patch(
         "src.tasks.subprocess.run"
     ) as mock_run, patch.object(command, "send_event"):
