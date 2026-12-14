@@ -14,6 +14,7 @@
 
 import contextlib
 import gc
+import os
 import sys
 import threading
 import time
@@ -56,6 +57,8 @@ class Utils(unittest.TestCase):
     def test_BlkInfo(self):
         bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
         bd.setup()
+        self.assertRegex(bd.blkdevice, r"^/dev/loop\d+$")
+        rdev = os.stat(bd.blkdevice).st_rdev
         devices = bd.blkdeviceinfo["blockdevices"]
         self.assertEqual(len(devices), 1)
         dev = dict(devices[0])
@@ -65,8 +68,8 @@ class Utils(unittest.TestCase):
         self.assertEqual(
             dev,
             {
-                "name": "loop0",
-                "maj:min": "7:0",
+                "name": Path(bd.blkdevice).name,
+                "maj:min": f"{os.major(rdev)}:{os.minor(rdev)}",
                 "rm": False,
                 "size": 1048576,
                 "ro": True,
@@ -181,12 +184,12 @@ class Utils(unittest.TestCase):
     def test_NbdSetup(self):
         bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
         bd.setup()
-        self.assertEqual(bd.blkdevice, "/dev/loop0")
+        self.assertRegex(bd.blkdevice, r"^/dev/loop\d+$")
 
     def test_LoSetup(self):
         bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
         bd.setup()
-        self.assertEqual(bd.blkdevice, "/dev/loop0")
+        self.assertRegex(bd.blkdevice, r"^/dev/loop\d+$")
 
     def test_LoSetupFail(self):
         with self.assertRaises(RuntimeError) as e:
@@ -497,11 +500,12 @@ class Utils(unittest.TestCase):
         bd.setup()
         bd.mountroot = self.mountroot
 
+        missing_partition = f"{bd.blkdevice}p999"
         with self.assertRaises(RuntimeError) as e:
-            bd.mount(partition_name="/dev/loop0p999")
+            bd.mount(partition_name=missing_partition)
         self.assertEqual(
             str(e.exception),
-            "Error running mount: partition name /dev/loop0p999 not found",
+            f"Error running mount: partition name {missing_partition} not found",
         )
 
         bd.umount()
@@ -513,7 +517,7 @@ class Utils(unittest.TestCase):
         bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
         bd.setup()
         bd.mountroot = self.mountroot
-        bd.mount(partition_name="/dev/loop0p1")
+        bd.mount(partition_name=f"{bd.blkdevice}p1")
 
         for folder in bd.mountpoints:
             self.assertFileExists(f"{folder}/testfile.txt")
@@ -548,7 +552,10 @@ class Utils(unittest.TestCase):
 
         bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
         bd.setup()
-        self.assertEqual(bd.partitions, ["/dev/loop0p1", "/dev/loop0p2"])
+        self.assertRegex(bd.blkdevice, r"^/dev/loop\d+$")
+        self.assertEqual(
+            bd.partitions, [f"{bd.blkdevice}p1", f"{bd.blkdevice}p2"]
+        )
 
     @patch("openrelik_worker_common.mount_utils.subprocess.run")
     def test_DetachDevice(self, mock_subprocess):
