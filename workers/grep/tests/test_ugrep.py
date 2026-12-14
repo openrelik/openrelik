@@ -21,7 +21,19 @@ import tempfile
 from collections import namedtuple
 from unittest import mock
 
-from src.task_ugrep import command, on_task_prerun, prepare_base_command
+from src.task_ugrep import TASK_METADATA, command, on_task_prerun, prepare_base_command
+
+
+def test_prepare_base_command_invert_match_metadata_key():
+    """prepare_base_command uses the invert_match key declared in TASK_METADATA."""
+    invert_key = next(
+        opt["name"]
+        for opt in TASK_METADATA["task_config"]
+        if opt["label"] == "invert match"
+    )
+    assert invert_key == "invert_match"
+    result = prepare_base_command({"pattern": "foo", invert_key: True})
+    assert "--invert-match" in result
 
 
 def test_prepare_base_command_basic():
@@ -37,7 +49,7 @@ def test_prepare_base_command_all_flags():
         "stats": True,
         "json_output": True,
         "decompress": True,
-        "invert-match": True,
+        "invert_match": True,
         "pattern": "test_pattern",
     }
     expected = [
@@ -58,7 +70,7 @@ def test_prepare_base_command_some_flags():
         "stats": False,
         "json_output": True,
         "decompress": False,
-        "invert-match": True,
+        "invert_match": True,
         "pattern": "another_pattern",
     }
     expected = ["ugrep", "--json", "--invert-match", "another_pattern", "--"]
