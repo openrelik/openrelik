@@ -26,16 +26,19 @@ import {
   Save,
   Shrink,
   Trash2,
+  Workflow as WorkflowIcon,
 } from '@/components/icons'
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 
 import TaskInspector from '@/components/workflow/TaskInspector.vue'
 import WorkflowGraph from '@/components/workflow/WorkflowGraph.vue'
 import WorkflowSummary from '@/components/workflow/WorkflowSummary.vue'
 import WorkflowTree from '@/components/workflow/WorkflowTree.vue'
 import Button from '@/components/base/Button.vue'
+import LoadState from '@/components/base/LoadState.vue'
 import SlidePane from '@/components/base/SlidePane.vue'
 import { useDelayedFlag } from '@/composables/useDelayedFlag'
+import type { QueryState } from '@/composables/useQueryCache'
 import { useRemembered } from '@/composables/useRemembered'
 import { openAddToWorkflow, type Anchor } from '@/composables/useRun'
 import {
@@ -72,7 +75,8 @@ import { runBlocker } from '@/utils/workflowSpec'
  * drops the explorer around it.
  */
 const props = defineProps<{
-  workflow: Workflow
+  workflow?: Workflow
+  state?: QueryState
   selectedId: string | null
   /** The task that produced the file highlighted in the listing below. */
   producerId: string | null
@@ -83,6 +87,8 @@ const emit = defineEmits<{
   discard: []
   /** A copy was made, in the folder with this id: open it. */
   copied: [folderId: number]
+  /** Retry loading the workflow after an error. */
+  retry: []
 }>()
 const modalStore = useModalStore()
 
@@ -93,8 +99,10 @@ const fullscreen = ref(false)
 const fullscreenGraph = ref<InstanceType<typeof WorkflowGraph> | null>(null)
 /** The folder's name, which is the workflow's. */
 const itemsStore = useItemsStore()
-const folderName = computed(
-  () => itemsStore.findFolder(props.workflow.folderId)?.name ?? props.workflow.name,
+const folderName = computed(() =>
+  props.workflow
+    ? (itemsStore.findFolder(props.workflow.folderId)?.name ?? props.workflow.name)
+    : '',
 )
 
 const VIEWS: { value: View; label: string; icon: typeof ListTree }[] = [
@@ -102,7 +110,7 @@ const VIEWS: { value: View; label: string; icon: typeof ListTree }[] = [
   { value: 'tree', label: 'Tree', icon: ListTree },
 ]
 
-const stats = computed(() => runStats(props.workflow))
+const stats = computed(() => (props.workflow ? runStats(props.workflow) : null))
 
 /**
  * The flowchart's groups can all be stacked, or all shown, at once. A group
@@ -110,7 +118,9 @@ const stats = computed(() => runStats(props.workflow))
  * nowhere to go, so "stack all" leaves it open.
  */
 const stacks = useGroupStacks()
-const allGroups = computed(() => everyGroup(props.workflow).map(({ group }) => group))
+const allGroups = computed(() =>
+  props.workflow ? everyGroup(props.workflow).map(({ group }) => group) : [],
+)
 /**
  * One toggle for them all: it stacks every group that can be, until they all
  * are — then it shows them all again. A mix (large groups start stacked,
@@ -132,8 +142,10 @@ function toggleGroups() {
   if (groupToggle.value.stack) stacks.stackAll(allGroups.value)
   else stacks.openAll(allGroups.value)
 }
-const selectedTask = computed(
-  () => everyTask(props.workflow).find((task) => task.id === props.selectedId) ?? null,
+const selectedTask = computed(() =>
+  props.workflow
+    ? (everyTask(props.workflow).find((task) => task.id === props.selectedId) ?? null)
+    : null,
 )
 // Keep the last selected task mounted while SlidePane collapses so the panel
 // slides out with its content instead of flashing an empty box.
@@ -142,20 +154,21 @@ watch(selectedTask, (current) => {
   if (current) shownTask.value = current
 })
 watch(
-  () => props.workflow.id,
+  () => props.workflow?.id,
   () => {
     shownTask.value = selectedTask.value
   },
 )
 
 function enterFullscreen() {
+  if (!props.workflow) return
   view.value = 'graph'
   open.value = true
   fullscreen.value = true
 }
 
-const activity = computed(() => workflowActivity(props.workflow.id))
-const editable = computed(() => props.workflow.draft && !activity.value.running)
+const activity = computed(() => workflowActivity(props.workflow?.id ?? 0))
+const editable = computed(() => !!props.workflow?.draft && !activity.value.running)
 const showSaving = useDelayedFlag(() => activity.value.saving)
 const showRunning = useDelayedFlag(() => activity.value.running)
 
@@ -163,28 +176,32 @@ const copying = ref(false)
 const showCopying = useDelayedFlag(() => copying.value)
 /** Copies the workflow into a new draft to remix; the view opens it. */
 async function copy() {
-  if (copying.value) return
+  if (!props.workflow || copying.value) return
   const folderId = props.workflow.folderId
   copying.value = true
   const made = await copyWorkflow(folderId).finally(() => (copying.value = false))
-  if (made && props.workflow.folderId === folderId) emit('copied', made.folderId)
+  if (made && props.workflow?.folderId === folderId) emit('copied', made.folderId)
 }
 
 /** What was just saved as a template, said for a few seconds. */
 const savedTemplate = ref<string | null>(null)
 let savedTimer: ReturnType<typeof setTimeout> | undefined
 async function saveTemplate() {
+  if (!props.workflow) return
   const folderId = props.workflow.folderId
   const name = await saveAsTemplate(folderId)
-  if (!name || props.workflow.folderId !== folderId) return
+  if (!name || props.workflow?.folderId !== folderId) return
   savedTemplate.value = name
   clearTimeout(savedTimer)
   savedTimer = setTimeout(() => (savedTemplate.value = null), 4000)
 }
-onUnmounted(() => clearTimeout(savedTimer))
+onUnmounted(() => {
+  clearTimeout(savedTimer)
+  clearSettle()
+})
 
 watch(
-  () => props.workflow.folderId,
+  () => props.workflow?.folderId,
   () => {
     fullscreen.value = false
     savedTemplate.value = null
@@ -195,45 +212,114 @@ watch(
 // Run checks the tasks against the workers online, so a draft keeps the registry loaded.
 const { available } = useWorkers()
 watch(
-  () => props.workflow.draft,
+  () => Boolean(props.workflow?.draft),
   (draft) => draft && loadWorkers(),
   { immediate: true },
 )
 const blocker = computed(() =>
-  props.workflow.draft ? runBlocker(props.workflow, available.value) : null,
+  props.workflow?.draft ? runBlocker(props.workflow, available.value) : null,
 )
 
 /** Add a worker (see `AddAt`): by default in a new group after the selected task, or on the inputs. */
 function add(at: AddAt = { after: props.selectedId }, anchor?: Anchor) {
-  if (editable.value) openAddToWorkflow(props.workflow, at, anchor)
+  if (props.workflow && editable.value) openAddToWorkflow(props.workflow, at, anchor)
 }
 
 /** Splits picked tasks out of their group into one of their own; undo is offered in the header. */
 function split(taskIds: string[]) {
-  if (editable.value) splitGroup(props.workflow.folderId, taskIds)
+  if (props.workflow && editable.value) splitGroup(props.workflow.folderId, taskIds)
 }
 
 /** Merges picked sibling groups into one; undo is offered in the header. */
 function merge(groupIds: string[]) {
-  if (editable.value) mergeGroups(props.workflow.folderId, groupIds)
+  if (props.workflow && editable.value) mergeGroups(props.workflow.folderId, groupIds)
 }
 
 /** Removes a task (and what follows it) from the draft; undo is offered in the header. */
 function remove(taskId: string) {
-  if (!editable.value || !removeTask(props.workflow.folderId, taskId)) return
+  if (!props.workflow || !editable.value || !removeTask(props.workflow.folderId, taskId)) return
   // The selection may have gone with it.
   if (props.selectedId && !findTask(props.workflow, props.selectedId)) emit('select', null)
 }
 
 /** The edit to this workflow that undo reverts next, if any. */
 const edit = computed(() =>
-  lastEdit.value?.folderId === props.workflow.folderId ? lastEdit.value : null,
+  props.workflow && lastEdit.value?.folderId === props.workflow.folderId ? lastEdit.value : null,
 )
 
 async function run() {
-  if (blocker.value || activity.value.running) return
+  if (!props.workflow || blocker.value || activity.value.running) return
   if (await runWorkflow(props.workflow.folderId)) emit('select', null)
 }
+
+// Smoothly settle the reserved loading well to the loaded chart's natural height.
+const SETTLE_FALLBACK_MS = 250
+const bodyEl = ref<HTMLElement | null>(null)
+const arrivedFromLoad = ref(false)
+const settling = ref(false)
+const settledHeight = ref<number | null>(null)
+let settleTimer: ReturnType<typeof setTimeout> | undefined
+
+function clearSettle() {
+  clearTimeout(settleTimer)
+  settling.value = false
+  settledHeight.value = null
+}
+
+function onBodyTransitionEnd(event: TransitionEvent) {
+  if (event.target === bodyEl.value && event.propertyName === 'height') clearSettle()
+}
+
+watch(
+  () => Boolean(props.workflow),
+  async (loaded, wasLoaded) => {
+    if (!loaded) {
+      clearSettle()
+      arrivedFromLoad.value = false
+      return
+    }
+    if (wasLoaded || !open.value || fullscreen.value) return
+    arrivedFromLoad.value = true
+    const el = bodyEl.value
+    if (!el) return
+
+    const supportsInterpolate =
+      typeof CSS !== 'undefined' &&
+      typeof CSS.supports === 'function' &&
+      CSS.supports('interpolate-size', 'allow-keywords')
+
+    if (supportsInterpolate) {
+      settling.value = true
+      clearTimeout(settleTimer)
+      settleTimer = setTimeout(clearSettle, SETTLE_FALLBACK_MS)
+      return
+    }
+
+    // Cross-browser fallback for Safari/Firefox without `interpolate-size`.
+    const fromHeight = el.offsetHeight
+    if (fromHeight <= 0) return
+    const borderHeight = el.offsetHeight - el.clientHeight
+    settledHeight.value = fromHeight
+    await nextTick()
+    if (!props.workflow || !open.value || fullscreen.value || bodyEl.value !== el) {
+      clearSettle()
+      return
+    }
+    const content = el.firstElementChild as HTMLElement | null
+    const targetHeight = (content?.offsetHeight ?? 0) + borderHeight
+    if (targetHeight <= borderHeight || Math.abs(targetHeight - fromHeight) < 1) {
+      clearSettle()
+      return
+    }
+    void el.offsetHeight
+    settling.value = true
+    settledHeight.value = targetHeight
+    clearTimeout(settleTimer)
+    settleTimer = setTimeout(clearSettle, SETTLE_FALLBACK_MS)
+  },
+)
+
+watch([open, fullscreen, view], clearSettle)
 
 /**
  * Keys: `f` opens full screen (from the flowchart); in a draft, `a` adds a worker (after the selected
@@ -241,7 +327,7 @@ async function run() {
  * then full screen, and nothing else reaches the listing behind the overlay.
  */
 function onKey(event: KeyboardEvent) {
-  if (modalStore.hasActiveModal) return
+  if (!props.workflow || modalStore.hasActiveModal) return
   if (isTyping(event) || event.target instanceof HTMLSelectElement || event.altKey) return
   // ⌘Z / Ctrl+Z: put back what was just removed.
   if (
@@ -323,43 +409,58 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, { capture: true }
           :class="{ '-rotate-90': !open }"
         />
       </button>
-      <WorkflowSummary :workflow="workflow" :stats="stats" />
-      <!-- Discard acts on the draft as a whole: beside its name, far from Run, and
-           quiet (ghost); deleting still asks first. -->
-      <Button
-        v-if="workflow.draft"
-        variant="ghost"
-        size="row"
-        :disabled="activity.running"
-        tooltip="Deletes the draft and its folder"
-        @click="emit('discard')"
-      >
-        <template #icon><Trash2 :size="11" :stroke-width="1.5" /></template>
-        Discard
-      </Button>
-      <span v-if="activity.saveError" role="alert" class="flex min-w-0 items-center gap-1.5">
-        <span class="truncate text-danger" v-overflow-tooltip
-          >not saved: {{ activity.saveError }}</span
+      <template v-if="workflow && stats">
+        <WorkflowSummary :workflow="workflow" :stats="stats" />
+        <!-- Discard acts on the draft as a whole: beside its name, far from Run, and
+             quiet (ghost); deleting still asks first. -->
+        <Button
+          v-if="workflow.draft"
+          variant="ghost"
+          size="row"
+          :disabled="activity.running"
+          tooltip="Deletes the draft and its folder"
+          @click="emit('discard')"
         >
-        <Button variant="ghost" size="row" @click="retrySave(workflow.folderId)">Retry</Button>
-      </span>
-      <span v-else-if="showSaving" class="text-ink-muted" aria-live="polite">saving…</span>
-      <span v-if="edit" class="flex min-w-0 items-center gap-1.5" aria-live="polite">
-        <span class="truncate text-ink-secondary">{{ edit.label }}</span>
-        <Button variant="ghost" size="row" :disabled="!editable" @click="edit.undo()">Undo</Button>
-      </span>
-      <span v-if="savedTemplate" class="min-w-0 truncate text-ink-secondary" aria-live="polite"
-        >Saved as template “{{ savedTemplate }}”</span
-      >
-      <span
-        v-if="activity.error"
-        role="alert"
-        class="min-w-0 truncate text-danger"
-        v-overflow-tooltip
-        >{{ activity.error }}</span
-      >
+          <template #icon><Trash2 :size="11" :stroke-width="1.5" /></template>
+          Discard
+        </Button>
+        <span v-if="activity.saveError" role="alert" class="flex min-w-0 items-center gap-1.5">
+          <span class="truncate text-danger" v-overflow-tooltip
+            >not saved: {{ activity.saveError }}</span
+          >
+          <Button variant="ghost" size="row" @click="retrySave(workflow.folderId)">Retry</Button>
+        </span>
+        <span v-else-if="showSaving" class="text-ink-muted" aria-live="polite">saving…</span>
+        <span v-if="edit" class="flex min-w-0 items-center gap-1.5" aria-live="polite">
+          <span class="truncate text-ink-secondary">{{ edit.label }}</span>
+          <Button variant="ghost" size="row" :disabled="!editable" @click="edit.undo()"
+            >Undo</Button
+          >
+        </span>
+        <span v-if="savedTemplate" class="min-w-0 truncate text-ink-secondary" aria-live="polite"
+          >Saved as template “{{ savedTemplate }}”</span
+        >
+        <span
+          v-if="activity.error"
+          role="alert"
+          class="min-w-0 truncate text-danger"
+          v-overflow-tooltip
+          >{{ activity.error }}</span
+        >
+      </template>
+      <WorkflowIcon
+        v-else
+        :size="14"
+        :stroke-width="1.5"
+        class="shrink-0 text-brand"
+        aria-hidden="true"
+      />
 
-      <div class="ml-auto flex items-center gap-1.5">
+      <div
+        v-if="workflow"
+        class="ml-auto flex items-center gap-1.5"
+        :class="{ 'workflow-reveal': arrivedFromLoad }"
+      >
         <!-- A segmented track, the live view lit: the system's "pick one of a few". -->
         <div
           class="flex items-center gap-0.5 rounded-(--radius-control) border border-border bg-canvas p-0.5"
@@ -443,38 +544,67 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, { capture: true }
     <!-- Slides up under the bar; its bottom rule goes with it. The full-screen
          chart replaces it while open. -->
     <SlidePane :open="open" edge="top">
-      <div v-if="!fullscreen" class="border-b border-border">
-        <WorkflowTree
-          v-if="view === 'tree'"
-          class="max-h-[70vh] overflow-y-auto"
-          :workflow="workflow"
-          :selected-id="selectedId"
-          :producer-id="producerId"
-          :editable="editable"
-          @select="emit('select', $event)"
-          @add="add"
-          @remove="remove"
-        />
-        <WorkflowGraph
+      <div
+        v-if="!fullscreen"
+        ref="bodyEl"
+        class="border-b border-border"
+        :class="[
+          !workflow ? (view === 'graph' ? 'h-48' : 'h-32') : 'h-auto',
+          settling ? 'overflow-hidden transition-[height] duration-200 ease-(--ease-standard)' : '',
+        ]"
+        :style="settledHeight !== null ? { height: `${settledHeight}px` } : undefined"
+        @transitionend="onBodyTransitionEnd"
+      >
+        <div v-if="workflow" :class="{ 'workflow-reveal': arrivedFromLoad }">
+          <WorkflowTree
+            v-if="view === 'tree'"
+            class="max-h-[70vh] overflow-y-auto"
+            :workflow="workflow"
+            :selected-id="selectedId"
+            :producer-id="producerId"
+            :editable="editable"
+            @select="emit('select', $event)"
+            @add="add"
+            @remove="remove"
+          />
+          <WorkflowGraph
+            v-else
+            capped
+            :workflow="workflow"
+            :selected-id="selectedId"
+            :producer-id="producerId"
+            :editable="editable"
+            @select="emit('select', $event)"
+            @add="add"
+            @remove="remove"
+            @split="split"
+            @merge="merge"
+          />
+        </div>
+        <div
           v-else
-          capped
-          :workflow="workflow"
-          :selected-id="selectedId"
-          :producer-id="producerId"
-          :editable="editable"
-          @select="emit('select', $event)"
-          @add="add"
-          @remove="remove"
-          @split="split"
-          @merge="merge"
-        />
+          class="flex h-full items-center"
+          :class="
+            view === 'graph'
+              ? 'bg-canvas bg-[radial-gradient(color-mix(in_oklab,var(--color-border)_45%,transparent)_1px,transparent_1px)] bg-size-[14px_14px]'
+              : 'bg-surface'
+          "
+        >
+          <LoadState
+            v-if="state"
+            :state="state"
+            noun="workflow"
+            :has-content="false"
+            @retry="emit('retry')"
+          />
+        </div>
       </div>
     </SlidePane>
 
     <!-- full screen: teleported so no ancestor's overflow or stacking can clip it -->
     <Teleport to="body">
       <div
-        v-if="fullscreen"
+        v-if="fullscreen && workflow && stats"
         tabindex="-1"
         v-autofocus
         v-trap-focus

@@ -18,6 +18,7 @@ import { RouterLink } from 'vue-router'
 
 import LoadState from '@/components/base/LoadState.vue'
 import { Workflow as WorkflowIcon } from '@/components/icons'
+import { loadWorkflow } from '@/composables/useWorkflow'
 import type { ActiveWorkflowSummary } from '@/api/types'
 import type { QueryState } from '@/composables/useQueryCache'
 import { formatDuration, stamp } from '@/utils/format'
@@ -28,6 +29,11 @@ defineProps<{
 }>()
 
 const emit = defineEmits<{ retry: [] }>()
+
+/** Starts fetching the workflow as navigation begins so FolderView joins it in parallel. */
+function warmWorkflow(wf: ActiveWorkflowSummary): void {
+  loadWorkflow(wf.folder_id, wf.id).catch(() => {})
+}
 </script>
 
 <template>
@@ -54,6 +60,7 @@ const emit = defineEmits<{ retry: [] }>()
               <RouterLink
                 :to="`/folder/${wf.folder_id}`"
                 class="flex items-center gap-2 text-ink hover:text-brand"
+                @click="warmWorkflow(wf)"
               >
                 <WorkflowIcon :size="13" :stroke-width="1.5" class="shrink-0 text-brand" />
                 <span class="truncate font-medium">{{

@@ -1072,4 +1072,86 @@ describe('FolderView', () => {
     await nextTick()
     expect(wrapper.get('button[aria-label="Close task"]').element.closest('[inert]')).not.toBeNull()
   })
+
+  it('renders WorkflowPanel shell immediately inside SlidePane for known workflow folders while workflow fetch is pending', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useAuthStore().setUser(operatorAlice)
+
+    useItemsStore().upsertItems([
+      {
+        id: 10,
+        parent: null,
+        kind: 'folder',
+        name: 'Incident Alpha',
+        owner: 'Alice Analyst',
+        modified: '2026-04-10T12:00:00Z',
+      },
+      {
+        id: 12,
+        parent: 10,
+        kind: 'folder',
+        name: 'Strings workflow',
+        owner: 'Alice Analyst',
+        modified: '2026-04-10T11:45:00Z',
+        workflowId: 77,
+      },
+    ])
+
+    let resolveWorkflow!: (record: WorkflowRecord) => void
+    vi.mocked(api.workflows.get).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveWorkflow = resolve
+        }),
+    )
+
+    const router = buildRouter()
+    await router.push('/folder/12')
+    await router.isReady()
+
+    wrapper = mount(
+      { template: '<router-view />' },
+      {
+        attachTo: document.body,
+        global: { plugins: [pinia, router, directives] },
+      },
+    )
+    await nextTick()
+
+    // While workflow fetch is still pending, WorkflowPanel shell and h-48 well are already mounted and open.
+    const collapseBtn = wrapper.get('button[aria-label="Collapse workflow"]')
+    expect(collapseBtn.element.closest('[inert]')).toBeNull()
+    expect(wrapper.find('.border-b.border-border.h-48').exists()).toBe(true)
+
+    resolveWorkflow({
+      id: 77,
+      uuid: 'wf-uuid-77',
+      display_name: 'Strings workflow',
+      spec_json: JSON.stringify({
+        workflow: {
+          type: 'chain',
+          isRoot: true,
+          tasks: [
+            {
+              type: 'task',
+              uuid: '11111111111111111111111111111111',
+              task_name: 'openrelik-worker-strings.tasks.strings',
+              queue_name: 'openrelik-worker-strings',
+              display_name: 'Strings',
+              description: 'Extract strings',
+              task_config: [],
+              tasks: [],
+            },
+          ],
+        },
+      }),
+      files: [{ id: 201, display_name: 'disk.raw' }],
+      tasks: [],
+      folder: { id: 12 },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Strings')
+  })
 })
