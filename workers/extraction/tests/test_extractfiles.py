@@ -76,7 +76,7 @@ def test_extract_full_file_path_task_success(mock_celery_task, mock_dependencies
         input_files=[{"id": "file1"}],
         output_path="/tmp/output",
         workflow_id="wf1",
-        task_config={"file_paths": "/Windows/System32/config/SYSTEM\n/etc/passwd"},
+        task_config={"extract_full_file_paths": "/Windows/System32/config/SYSTEM\n/etc/passwd"},
     )
 
     assert result == "serialized_result"
@@ -102,7 +102,7 @@ def test_extract_full_file_path_task_no_file_paths(mock_celery_task, mock_depend
     mock_dependencies["create_task_result"].return_value = "empty_result"
 
     result = extractfiles.extract_full_file_path_task.__class__.run(
-        mock_celery_task, task_config={"file_paths": ""}, workflow_id="wf1"
+        mock_celery_task, task_config={"extract_full_file_paths": ""}, workflow_id="wf1"
     )
 
     assert result == "empty_result"
@@ -123,7 +123,7 @@ def test_extract_full_file_path_task_no_input_files(
     result = extractfiles.extract_full_file_path_task.__class__.run(
         mock_celery_task,
         input_files=[],
-        task_config={"file_paths": "/some/path"},
+        task_config={"extract_full_file_paths": "/some/path"},
         workflow_id="wf1",
     )
 
@@ -144,7 +144,7 @@ def test_extract_full_file_path_task_mount_failure(mock_celery_task, mock_depend
     mock_dependencies["create_task_result"].return_value = "result"
 
     result = extractfiles.extract_full_file_path_task.__class__.run(
-        mock_celery_task, task_config={"file_paths": "/path/to/file"}, workflow_id="wf1"
+        mock_celery_task, task_config={"extract_full_file_paths": "/path/to/file"}, workflow_id="wf1"
     )
 
     assert result == "result"
@@ -173,7 +173,7 @@ def test_extract_full_file_path_task_file_not_found(
     mock_dependencies["create_task_result"].return_value = "result"
 
     result = extractfiles.extract_full_file_path_task.__class__.run(
-        mock_celery_task, task_config={"file_paths": "/path/to/file"}, workflow_id="wf1"
+        mock_celery_task, task_config={"extract_full_file_paths": "/path/to/file"}, workflow_id="wf1"
     )
 
     assert result == "result"
@@ -206,7 +206,7 @@ def test_extract_full_file_path_task_copy_failure(mock_celery_task, mock_depende
 
     result = extractfiles.extract_full_file_path_task.__class__.run(
         mock_celery_task,
-        task_config={"file_paths": "/path/to/file"},
+        task_config={"extract_full_file_paths": "/path/to/file"},
         workflow_id="wf1",
     )
 
@@ -243,7 +243,7 @@ def test_extract_full_file_path_task_copy_failure_partial_success(
 
     result = extractfiles.extract_full_file_path_task.__class__.run(
         mock_celery_task,
-        task_config={"file_paths": "/first\n/second"},
+        task_config={"extract_full_file_paths": "/first\n/second"},
         workflow_id="wf1",
     )
 
@@ -275,7 +275,7 @@ def test_extract_full_file_path_task_setup_exception(
     with pytest.raises(Exception, match="Setup failed"):
         extractfiles.extract_full_file_path_task.__class__.run(
             mock_celery_task,
-            task_config={"file_paths": "/path/to/file"},
+            task_config={"extract_full_file_paths": "/path/to/file"},
             workflow_id="wf1",
         )
 
@@ -297,7 +297,7 @@ def test_extract_full_file_path_task_mount_exception(
     with pytest.raises(Exception, match="Mount failed"):
         extractfiles.extract_full_file_path_task.__class__.run(
             mock_celery_task,
-            task_config={"file_paths": "/path/to/file"},
+            task_config={"extract_full_file_paths": "/path/to/file"},
             workflow_id="wf1",
         )
 
@@ -319,7 +319,7 @@ def test_extract_full_file_path_task_path_traversal_raises(
     with pytest.raises(RuntimeError, match="Path traversal attempt detected"):
         extractfiles.extract_full_file_path_task.__class__.run(
             mock_celery_task,
-            task_config={"file_paths": "../../etc/passwd"},
+            task_config={"extract_full_file_paths": "../../etc/passwd"},
             workflow_id="wf1",
         )
 
@@ -365,7 +365,7 @@ def test_extract_full_file_path_task_multi_mountpoint_second_partition(
             mock_celery_task,
             output_path=str(output_dir),
             workflow_id="wf-multi-part",
-            task_config={"file_paths": "/etc/hosts"},
+            task_config={"extract_full_file_paths": "/etc/hosts"},
         )
 
     assert result == "serialized_result"
@@ -426,7 +426,7 @@ def test_extract_full_file_path_task_multiple_images_reports_failing_image(
             mock_celery_task,
             output_path=str(output_dir),
             workflow_id="wf-multi-img",
-            task_config={"file_paths": "/etc/nginx/nginx.conf"},
+            task_config={"extract_full_file_paths": "/etc/nginx/nginx.conf"},
         )
 
     assert result == "serialized_result"
@@ -454,7 +454,7 @@ def test_extract_full_file_path_task_no_path_in_input(
     mock_dependencies["create_task_result"].return_value = "result"
 
     extractfiles.extract_full_file_path_task.__class__.run(
-        mock_celery_task, task_config={"file_paths": "/path/to/file"}, workflow_id="wf1"
+        mock_celery_task, task_config={"extract_full_file_paths": "/path/to/file"}, workflow_id="wf1"
     )
 
     mock_dependencies["block_device"].assert_not_called()
@@ -522,7 +522,7 @@ def test_extract_full_file_path_task_skips_symlinks(tmp_path, mock_celery_task):
             output_path=str(output_dir),
             workflow_id="wf-symlinks",
             task_config={
-                "file_paths": "/real.txt\n/rel_link.txt\n/abs_link.txt\n/dangling_link.txt"
+                "extract_full_file_paths": "/real.txt\n/rel_link.txt\n/abs_link.txt\n/dangling_link.txt"
             },
         )
 
@@ -590,7 +590,7 @@ def test_extract_full_file_path_task_blocks_symlink_parent_traversal(
             input_files=None,
             output_path=str(output_dir),
             workflow_id="wf-traversal",
-            task_config={"file_paths": "/escape/secret.txt\n/after.txt"},
+            task_config={"extract_full_file_paths": "/escape/secret.txt\n/after.txt"},
         )
 
     mock_bd.umount.assert_called_once()
@@ -606,3 +606,81 @@ def test_extract_full_file_path_task_blocks_symlink_parent_traversal(
     assert "image.raw" in task_report["content"]
     assert "/escape/secret.txt" in task_report["content"]
     assert "resolves outside mountpoint" in task_report["content"]
+
+
+def test_extract_full_file_path_task_reads_metadata_config_key(
+    mock_celery_task, mock_dependencies
+):
+    """Task reads the config key declared in TASK_METADATA."""
+    config_key = extractfiles.TASK_METADATA["task_config"][0]["name"]
+    mock_dependencies["get_input_files"].return_value = [
+        {"id": "file1", "path": "/path/to/image.raw"}
+    ]
+    mock_bd_instance = mock_dependencies["block_device"].return_value
+    mock_bd_instance.mount.return_value = ["/mnt/partition1"]
+    mock_dependencies["exists"].return_value = True
+    mock_dependencies["isfile"].return_value = True
+
+    mock_output_file = Mock()
+    mock_output_file.path = "/tmp/output/extracted_file"
+    mock_output_file.to_dict.return_value = {"id": "out1", "display_name": "passwd"}
+    mock_dependencies["create_output_file"].return_value = mock_output_file
+    mock_dependencies["create_task_result"].return_value = "serialized_result"
+
+    result = extractfiles.extract_full_file_path_task.__class__.run(
+        mock_celery_task,
+        output_path="/tmp/output",
+        workflow_id="wf-metadata-key",
+        task_config={config_key: "/etc/passwd"},
+    )
+
+    assert result == "serialized_result"
+    mock_bd_instance.setup.assert_called_once()
+    mock_dependencies["shutil_copy"].assert_called_once()
+    mock_bd_instance.umount.assert_called_once()
+
+
+def test_extract_full_file_path_task_none_config(mock_celery_task, mock_dependencies):
+    """Passing task_config=None returns an empty result without raising."""
+    mock_dependencies["get_input_files"].return_value = [
+        {"id": "file1", "path": "/path/to/image.raw"}
+    ]
+    mock_dependencies["create_task_result"].return_value = "empty_result"
+
+    result = extractfiles.extract_full_file_path_task.__class__.run(
+        mock_celery_task, task_config=None, workflow_id="wf-none"
+    )
+
+    assert result == "empty_result"
+    mock_dependencies["block_device"].assert_not_called()
+
+
+def test_extract_full_file_path_task_legacy_file_paths_fallback(
+    mock_celery_task, mock_dependencies
+):
+    """Saved templates using the legacy file_paths key still work."""
+    mock_dependencies["get_input_files"].return_value = [
+        {"id": "file1", "path": "/path/to/image.raw"}
+    ]
+    mock_bd_instance = mock_dependencies["block_device"].return_value
+    mock_bd_instance.mount.return_value = ["/mnt/partition1"]
+    mock_dependencies["exists"].return_value = True
+    mock_dependencies["isfile"].return_value = True
+
+    mock_output_file = Mock()
+    mock_output_file.path = "/tmp/output/extracted_file"
+    mock_output_file.to_dict.return_value = {"id": "out1", "display_name": "passwd"}
+    mock_dependencies["create_output_file"].return_value = mock_output_file
+    mock_dependencies["create_task_result"].return_value = "serialized_result"
+
+    result = extractfiles.extract_full_file_path_task.__class__.run(
+        mock_celery_task,
+        output_path="/tmp/output",
+        workflow_id="wf-legacy-key",
+        task_config={"file_paths": "/etc/passwd"},
+    )
+
+    assert result == "serialized_result"
+    mock_bd_instance.setup.assert_called_once()
+    mock_dependencies["shutil_copy"].assert_called_once()
+    mock_bd_instance.umount.assert_called_once()

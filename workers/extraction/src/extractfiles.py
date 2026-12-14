@@ -89,7 +89,12 @@ def extract_full_file_path_task(
     )
     output_files = []
 
-    file_paths_str = task_config.get("file_paths", "")
+    task_config = task_config or {}
+    file_paths_str = (
+        task_config.get("extract_full_file_paths")
+        or task_config.get("file_paths")
+        or ""
+    )
     file_paths = [path.strip() for path in file_paths_str.splitlines() if path.strip()]
 
     if not file_paths:
