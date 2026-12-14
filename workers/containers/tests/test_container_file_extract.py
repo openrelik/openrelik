@@ -593,6 +593,161 @@ class TestContainerFileExtract(unittest.TestCase):
             mock_log_file, "Done processing /fake/disk.qcow2"
         )
 
+    @patch("src.container_file_extract._get_containers_info")
+    @patch("src.container_file_extract.uuid4")
+    @patch("src.container_file_extract.os.mkdir")
+    @patch("src.container_file_extract.shutil.rmtree")
+    @patch("src.container_file_extract.mount_container")
+    @patch("src.container_file_extract.unmount_container")
+    @patch("src.container_file_extract._extract_file_and_directory", return_value=[])
+    def test_run_container_file_extraction_unmounts_when_no_files_extracted(
+        self,
+        _mock_extract,
+        mock_unmount_container,
+        mock_mount_container,
+        mock_shutil_rmtree,
+        _mock_os_mkdir,
+        mock_uuid4,
+        mock_get_containers_info,
+    ) -> None:
+        """Container mountpoint is unmounted and removed even when zero files match."""
+        container_id = "container_abc123"
+        mock_get_containers_info.return_value = {container_id: {"ID": container_id}}
+        mock_uuid4.return_value = MagicMock(hex="abcdef123456")
+        expected_mount_dir = os.path.join("/tmp/test_output", "abcdef")
+        mock_mount_container.return_value = expected_mount_dir
+
+        extracted = run_container_file_extraction(
+            input_file={"id": "disk.raw", "display_name": "disk.raw"},
+            output_path="/tmp/test_output",
+            log_file=MagicMock(path="/tmp/test_output/log"),
+            disk_mountpoint="/mnt/mock_disk",
+            container_ids=[container_id],
+            file_paths=["/nonexistent"],
+        )
+
+        self.assertEqual(extracted, [])
+        mock_unmount_container.assert_called_once_with(container_id, expected_mount_dir)
+        mock_shutil_rmtree.assert_called_once_with(expected_mount_dir)
+
+    @patch("src.container_file_extract._get_containers_info")
+    @patch("src.container_file_extract.uuid4")
+    @patch("src.container_file_extract.os.mkdir")
+    @patch("src.container_file_extract.shutil.rmtree")
+    @patch("src.container_file_extract.mount_container")
+    @patch("src.container_file_extract.unmount_container")
+    @patch(
+        "src.container_file_extract._extract_file_and_directory",
+        side_effect=OSError("extract failed"),
+    )
+    def test_run_container_file_extraction_unmounts_on_extract_error(
+        self,
+        _mock_extract,
+        mock_unmount_container,
+        mock_mount_container,
+        mock_shutil_rmtree,
+        _mock_os_mkdir,
+        mock_uuid4,
+        mock_get_containers_info,
+    ) -> None:
+        """Container mountpoint is unmounted and removed even if extraction raises."""
+        container_id = "container_abc123"
+        mock_get_containers_info.return_value = {container_id: {"ID": container_id}}
+        mock_uuid4.return_value = MagicMock(hex="abcdef123456")
+        expected_mount_dir = os.path.join("/tmp/test_output", "abcdef")
+        mock_mount_container.return_value = expected_mount_dir
+
+        with self.assertRaises(OSError):
+            run_container_file_extraction(
+                input_file={"id": "disk.raw", "display_name": "disk.raw"},
+                output_path="/tmp/test_output",
+                log_file=MagicMock(path="/tmp/test_output/log"),
+                disk_mountpoint="/mnt/mock_disk",
+                container_ids=[container_id],
+                file_paths=["/etc/passwd"],
+            )
+
+        mock_unmount_container.assert_called_once_with(container_id, expected_mount_dir)
+        mock_shutil_rmtree.assert_called_once_with(expected_mount_dir)
+
+    @patch("src.container_file_extract._get_containers_info")
+    @patch("src.container_file_extract.uuid4")
+    @patch("src.container_file_extract.os.mkdir")
+    @patch("src.container_file_extract.os.path.ismount", return_value=True)
+    @patch("src.container_file_extract.shutil.rmtree")
+    @patch("src.container_file_extract.mount_container")
+    @patch("src.container_file_extract.unmount_container")
+    @patch("src.container_file_extract._extract_file_and_directory", return_value=[])
+    def test_run_container_file_extraction_skips_rmtree_when_still_mounted(
+        self,
+        _mock_extract,
+        mock_unmount_container,
+        mock_mount_container,
+        mock_shutil_rmtree,
+        _mock_ismount,
+        _mock_os_mkdir,
+        mock_uuid4,
+        mock_get_containers_info,
+    ) -> None:
+        """If unmount_container fails and path stays mounted, rmtree is skipped."""
+        container_id = "container_abc123"
+        mock_get_containers_info.return_value = {container_id: {"ID": container_id}}
+        mock_uuid4.return_value = MagicMock(hex="abcdef123456")
+        expected_mount_dir = os.path.join("/tmp/test_output", "abcdef")
+        mock_mount_container.return_value = expected_mount_dir
+
+        extracted = run_container_file_extraction(
+            input_file={"id": "disk.raw", "display_name": "disk.raw"},
+            output_path="/tmp/test_output",
+            log_file=MagicMock(path="/tmp/test_output/log"),
+            disk_mountpoint="/mnt/mock_disk",
+            container_ids=[container_id],
+            file_paths=["/nonexistent"],
+        )
+
+        self.assertEqual(extracted, [])
+        mock_unmount_container.assert_called_once_with(container_id, expected_mount_dir)
+        mock_shutil_rmtree.assert_not_called()
+
+    @patch("src.container_file_extract._get_containers_info")
+    @patch("src.container_file_extract.uuid4")
+    @patch("src.container_file_extract.os.mkdir")
+    @patch("src.container_file_extract.os.path.ismount", return_value=False)
+    @patch("src.container_file_extract.shutil.rmtree")
+    @patch("src.container_file_extract.mount_container", return_value=None)
+    @patch("src.container_file_extract.unmount_container")
+    @patch("src.container_file_extract._extract_file_and_directory")
+    def test_run_container_file_extraction_cleans_up_on_mount_failure(
+        self,
+        mock_extract,
+        mock_unmount_container,
+        _mock_mount_container,
+        mock_shutil_rmtree,
+        _mock_ismount,
+        _mock_os_mkdir,
+        mock_uuid4,
+        mock_get_containers_info,
+    ) -> None:
+        """Failed mount skips extraction and still runs cleanup."""
+        container_id = "container_abc123"
+        mock_get_containers_info.return_value = {container_id: {"ID": container_id}}
+        mock_uuid4.return_value = MagicMock(hex="abcdef123456")
+        expected_mount_dir = os.path.join("/tmp/test_output", "abcdef")
+
+        extracted = run_container_file_extraction(
+            input_file={"id": "disk.raw", "display_name": "disk.raw"},
+            output_path="/tmp/test_output",
+            log_file=MagicMock(path="/tmp/test_output/log"),
+            disk_mountpoint="/mnt/mock_disk",
+            container_ids=[container_id],
+            file_paths=["/etc/passwd"],
+        )
+
+        self.assertEqual(extracted, [])
+        mock_extract.assert_not_called()
+        mock_unmount_container.assert_called_once_with(container_id, expected_mount_dir)
+        mock_shutil_rmtree.assert_called_once_with(expected_mount_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

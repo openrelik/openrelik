@@ -449,6 +449,50 @@ class TestContainerExport(unittest.TestCase):
             text=True,
         )
 
+    @patch("src.container_export.export_all_containers", return_value=[])
+    @patch("src.container_export.container_root_exists", return_value=True)
+    @patch("src.container_export.create_task_result", return_value="encoded_result")
+    @patch("src.container_export.BlockDevice")
+    @patch("src.container_export.log_entry")
+    @patch("src.container_export.create_output_file", return_value=mock_log_file_instance)
+    @patch("src.container_export.telemetry")
+    @patch("src.container_export.get_input_files")
+    def test_container_export_none_task_config(
+        self,
+        mock_get_input_files,
+        _mock_telemetry,
+        _mock_create_output_file,
+        _mock_log_entry,
+        mock_block_device_cls,
+        _mock_create_task_result,
+        _mock_container_root_exists,
+        mock_export_all,
+    ):
+        """Passing task_config=None passes an empty dict through to export_all_containers."""
+        input_file = {
+            "id": "disk.raw",
+            "path": "/fake/disk.raw",
+            "display_name": "disk.raw",
+        }
+        mock_get_input_files.return_value = [input_file]
+        mock_block_device_cls.return_value.mount.return_value = ["/mnt/disk"]
+        mock_task = MagicMock()
+        mock_task.request.id = "task-123"
+
+        result = container_export.__class__.run(
+            mock_task,
+            pipe_result=None,
+            input_files=[],
+            output_path="/fake/output",
+            workflow_id="test_workflow_id",
+            task_config=None,
+        )
+
+        self.assertEqual(result, "encoded_result")
+        mock_export_all.assert_called_once_with(
+            input_file, "/fake/output", mock_log_file_instance, "/mnt/disk", {}
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
