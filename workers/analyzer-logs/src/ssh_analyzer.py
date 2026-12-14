@@ -240,6 +240,7 @@ class LinuxSSHAnalysisTask:
                         )
                         if records:
                             ssh_records += records
+                    continue
                 except gzip.BadGzipFile as e:
                     msg = f"Error opening a bad gzip file {log_filename}: {e}"
                     log.warning(msg)

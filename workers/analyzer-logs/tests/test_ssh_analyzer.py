@@ -15,7 +15,9 @@
 """Task for Linux SSH analysis."""
 
 import datetime
+import gzip
 import os
+from unittest.mock import patch
 import pandas as pd
 import pytest
 
@@ -112,3 +114,21 @@ class TestLinuxSSHAnalysisTask:
         analyzer.brute_force_analysis(df)
         assert len(analyzer.parsing_warnings) > 0
         assert any("Missing required field" in w or "requirements" in w for w in analyzer.parsing_warnings)
+
+    def test_read_logs_gzipped_file_parsed_once(self, tmp_path):
+        """Gzipped SSH logs are parsed once via gzip.open and not re-read as plain text."""
+        gz_path = tmp_path / "secure.1.gz"
+        with open("test_data/secure.1", "rb") as src_fh, gzip.open(gz_path, "wb") as dst_fh:
+            dst_fh.write(src_fh.read())
+
+        analyzer = ssh_analyzer.LinuxSSHAnalysisTask()
+        with patch.object(
+            analyzer, "parse_log_data", wraps=analyzer.parse_log_data
+        ) as spy_parse:
+            result = analyzer.read_logs(
+                input_files=[{"display_name": "secure.1.gz", "path": str(gz_path)}]
+            )
+
+        assert spy_parse.call_count == 1
+        assert not result.empty
+        assert analyzer.parsing_warnings == []
