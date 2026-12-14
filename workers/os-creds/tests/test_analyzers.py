@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import patch, mock_open, MagicMock
 
+from openrelik_worker_common.reporting import Priority
 from src.analyzers import linux_analyzer, windows_analyzer
 
 class TestAnalyzers(unittest.TestCase):
@@ -14,6 +15,14 @@ class TestAnalyzers(unittest.TestCase):
         mock_brute.return_value = [("hash1", "password")]
         res = linux_analyzer.analyse_shadow_file(["hash1"], "shadow", {"hash1": "root"})
         self.assertEqual(res.summary, "Shadow file analysis of shadow found 1 weak password(s)")
+        self.assertEqual(res.priority, Priority.CRITICAL)
+
+    @patch("src.analyzers.linux_analyzer.bruteforce_password_hashes")
+    def test_analyse_shadow_file_no_weak_passwords(self, mock_brute):
+        mock_brute.return_value = []
+        res = linux_analyzer.analyse_shadow_file(["hash1"], "shadow", {"hash1": "root"})
+        self.assertEqual(res.summary, "No weak passwords found")
+        self.assertEqual(res.priority, Priority.LOW)
             
     @patch("src.analyzers.windows_analyzer.bruteforce_password_hashes")
     def test_analyse_windows_creds(self, mock_brute):

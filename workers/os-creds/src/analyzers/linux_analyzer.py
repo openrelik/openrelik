@@ -70,7 +70,7 @@ def analyse_shadow_file(shadow, path, hashes, timeout=300):
     report = Report("Linux Account Analyzer")
     summary_section = report.add_section()
     details_section = report.add_section()
-    priority = Priority.LOW
+    report.priority = Priority.LOW
 
     weak_passwords = bruteforce_password_hashes(
         shadow,
@@ -80,7 +80,7 @@ def analyse_shadow_file(shadow, path, hashes, timeout=300):
         timeout=timeout)
 
     if weak_passwords:
-        priority = Priority.CRITICAL
+        report.priority = Priority.CRITICAL
         report.summary = f'Shadow file analysis of {path} found {len(weak_passwords):n} weak password(s)'
         line = f'{len(weak_passwords):n} weak password(s) found:'
         details_section.add_bullet(line)
