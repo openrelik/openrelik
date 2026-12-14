@@ -67,6 +67,55 @@ def _extract_system_and_sam_from_input_files(files):
     return (system, sam)
 
 
+def _extract_secretsdump_hashes(
+    system_path: str, source_flag: str, source_path: str, output_ext: str
+):
+    """Run secretsdump.py into an isolated temp directory and parse NTLM hashes."""
+    # Default (empty) hash
+    ignore_creds = ["31d6cfe0d16ae931b73c59d7e0c089c0"]
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        output_prefix = os.path.join(tmp_dir, "hashes")
+        cmd = [
+            "secretsdump.py",
+            "-system",
+            system_path,
+            source_flag,
+            source_path,
+            "-hashes",
+            "lmhash:nthash",
+            "LOCAL",
+            "-outputfile",
+            output_prefix,
+        ]
+
+        ret_code = execution_helper(cmd)
+        if ret_code != 0:
+            cmd_string = " ".join(cmd)
+            raise RuntimeError(
+                f"Unable to execute command {cmd_string} -- Return Code {ret_code:d}"
+            )
+
+        creds = []
+        hashnames: dict[str, str] = {}
+        hash_file = output_prefix + output_ext
+        if os.path.isfile(hash_file):
+            with open(hash_file, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    (username, _, _, passwdhash, _, _, _) = line.split(":")
+                    if passwdhash in ignore_creds:
+                        continue
+                    creds.append(line.strip())
+                    if passwdhash in hashnames:
+                        hashnames[passwdhash] = hashnames[passwdhash] + ", " + username
+                    else:
+                        hashnames[passwdhash] = username
+        else:
+            raise RuntimeError("Extracted hash file not found.")
+
+    return (creds, hashnames)
+
+
 def _extract_windows_hashes(location: str, system: str = "SYSTEM", sam: str = "SAM"):
     """Dump the secrets from the Windows registry files.
 
@@ -82,50 +131,12 @@ def _extract_windows_hashes(location: str, system: str = "SYSTEM", sam: str = "S
         creds (list): List of strings containing raw extracted credentials
         hashnames (dict): Dict mapping hash back to username for convenience.
     """
-
-    # Default (empty) hash
-    IGNORE_CREDS = ["31d6cfe0d16ae931b73c59d7e0c089c0"]
-
-    hash_file = os.path.join(tempfile.gettempdir(), "windows_hashes")
-    cmd = [
-        "secretsdump.py",
-        "-system",
-        os.path.join(location, system),
-        "-sam",
-        os.path.join(location, sam),
-        "-hashes",
-        "lmhash:nthash",
-        "LOCAL",
-        "-outputfile",
-        hash_file,
-    ]
-
-    ret_code = execution_helper(cmd)
-    if ret_code != 0:
-        cmd_string = " ".join(cmd)
-        raise RuntimeError(
-            f"Unable to execute command {cmd_string} -- Return Code {ret_code:d}"
-        )
-
-    creds = []
-    hashnames: dict[str, str] = {}
-    hash_file = hash_file + ".sam"
-    if os.path.isfile(hash_file):
-        with open(hash_file, "r", encoding="utf-8") as fh:
-            for line in fh:
-                (username, _, _, passwdhash, _, _, _) = line.split(":")
-                if passwdhash in IGNORE_CREDS:
-                    continue
-                creds.append(line.strip())
-                if passwdhash in hashnames:
-                    hashnames[passwdhash] = hashnames[passwdhash] + ", " + username
-                else:
-                    hashnames[passwdhash] = username
-        os.remove(hash_file)
-    else:
-        raise RuntimeError("Extracted hash file not found.")
-
-    return (creds, hashnames)
+    return _extract_secretsdump_hashes(
+        system_path=os.path.join(location, system),
+        source_flag="-sam",
+        source_path=os.path.join(location, sam),
+        output_ext=".sam",
+    )
 
 
 def _extract_ad_hashes(path, system, ntds_location):
@@ -143,48 +154,12 @@ def _extract_ad_hashes(path, system, ntds_location):
         creds (list[str]): List of strings containing raw extracted credentials
         hashnames (dict): Dict mapping hash back to username for convenience.
     """
-    # Default (empty) hash
-    IGNORE_CREDS = ["31d6cfe0d16ae931b73c59d7e0c089c0"]
-
-    hash_file = os.path.join(tempfile.gettempdir(), "ad_hashes")
-    cmd = [
-        "secretsdump.py",
-        "-system",
-        os.path.join(path, system),
-        "-ntds",
-        ntds_location,
-        "-hashes",
-        "lmhash:nthash",
-        "LOCAL",
-        "-outputfile",
-        hash_file,
-    ]
-
-    ret_code = execution_helper(cmd)
-    if ret_code != 0:
-        raise RuntimeError(
-            f"Unable to execute command {cmd:s} -- Return Code {ret_code:d}"
-        )
-
-    creds = []
-    hashnames = {}
-    hash_file = hash_file + ".ntds"
-    if os.path.isfile(hash_file):
-        with open(hash_file, "r", encoding="utf-8") as fh:
-            for line in fh:
-                (username, _, _, passwdhash, _, _, _) = line.split(":")
-                if passwdhash in IGNORE_CREDS:
-                    continue
-                creds.append(line.strip())
-                if passwdhash in hashnames:
-                    hashnames[passwdhash] = hashnames[passwdhash] + ", " + username
-                else:
-                    hashnames[passwdhash] = username
-        os.remove(hash_file)
-    else:
-        raise RuntimeError("Extracted hash file not found.")
-
-    return (creds, hashnames)
+    return _extract_secretsdump_hashes(
+        system_path=os.path.join(path, system),
+        source_flag="-ntds",
+        source_path=ntds_location,
+        output_ext=".ntds",
+    )
 
 
 def analyse_windows_creds(creds, hashnames, timeout=300):
