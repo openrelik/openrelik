@@ -44,15 +44,15 @@ TASK_METADATA = {
             "name": "entropy-threshold",
             "label": "Entropy threshold value",
             "description": f"Entropy threshold value. (default is {HIGH_ENTROPY_THRESHOLD})",
-            "type": "string",
-            "require": False,
+            "type": "text",
+            "required": False,
         },
         {
             "name": "max-filesize",
             "label": "Maximum size",
             "description": f"Maximum size (in MB) of files this will compute the entropy of (default is {MAX_FILE_SIZE_MB}MB)",
-            "type": "string",
-            "require": False,
+            "type": "text",
+            "required": False,
         }
     ],
 }
@@ -75,6 +75,14 @@ def calculate_entropy(data: bytes) -> float:
         if p_x > 0:
             entropy -= p_x * math.log(p_x, 2)
     return entropy
+
+
+def _parse_number(value, default):
+    if value is None or value == "":
+        return default
+    if isinstance(value, (int, float)):
+        return value
+    return float(value)
 
 
 @celery.task(bind=True, name=TASK_NAME, metadata=TASK_METADATA)
@@ -102,9 +110,12 @@ def run_entropy_task(
 
     high_entropy_files = []
 
-    high_entropy_thershold = task_config.get("entropy-threshold") or HIGH_ENTROPY_THRESHOLD
+    task_config = task_config or {}
+    high_entropy_thershold = _parse_number(
+        task_config.get("entropy-threshold"), HIGH_ENTROPY_THRESHOLD
+    )
 
-    max_file_size_mb = task_config.get("max-filesize") or MAX_FILE_SIZE_MB
+    max_file_size_mb = _parse_number(task_config.get("max-filesize"), MAX_FILE_SIZE_MB)
     skipped_count = 0
 
     string_io = io.StringIO()
