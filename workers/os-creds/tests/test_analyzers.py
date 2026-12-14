@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch, mock_open, MagicMock
 
@@ -37,9 +38,8 @@ class TestAnalyzers(unittest.TestCase):
         self.assertEqual(res, 0)
 
     @patch("src.analyzers.windows_analyzer.os.path.isfile")
-    @patch("src.analyzers.windows_analyzer.os.remove")
     @patch("src.analyzers.windows_analyzer.subprocess.run")
-    def test_extract_windows_hashes(self, mock_run, mock_remove, mock_isfile):
+    def test_extract_windows_hashes(self, mock_run, mock_isfile):
         mock_run.return_value.returncode = 0
         mock_isfile.return_value = True
         with patch("builtins.open", mock_open(read_data="admin:1000:aad3:hash1:::\nuser2:1001:aad3:hash1:::\nignore:1002:aad3:31d6cfe0d16ae931b73c59d7e0c089c0:::\n")):
@@ -52,9 +52,8 @@ class TestAnalyzers(unittest.TestCase):
             windows_analyzer._extract_windows_hashes("/tmp")
 
     @patch("src.analyzers.windows_analyzer.os.path.isfile")
-    @patch("src.analyzers.windows_analyzer.os.remove")
     @patch("src.analyzers.windows_analyzer.subprocess.run")
-    def test_extract_ad_hashes(self, mock_run, mock_remove, mock_isfile):
+    def test_extract_ad_hashes(self, mock_run, mock_isfile):
         mock_run.return_value.returncode = 0
         mock_isfile.return_value = True
         with patch("builtins.open", mock_open(read_data="admin:1000:aad3:hash1:::\nuser2:1001:aad3:hash1:::\nignore:1002:aad3:31d6cfe0d16ae931b73c59d7e0c089c0:::\n")):
@@ -80,6 +79,80 @@ class TestAnalyzers(unittest.TestCase):
         with patch("src.analyzers.windows_analyzer._extract_ad_hashes") as mock_extract_ad:
             mock_extract_ad.return_value = ["hash1"], {"hash1": "admin"}
             res = windows_analyzer.analyze_accts(input_data)
+
+    def test_extract_ad_hashes_nonzero_exit_raises_runtime_error(self):
+        created_dirs = []
+
+        def fake_exec(cmd):
+            out_prefix = cmd[cmd.index("-outputfile") + 1]
+            created_dirs.append(os.path.dirname(out_prefix))
+            with open(out_prefix + ".ntds", "w", encoding="utf-8") as fh:
+                fh.write("partial output\n")
+            return 1
+
+        with patch("src.analyzers.windows_analyzer.execution_helper", side_effect=fake_exec):
+            with self.assertRaises(RuntimeError) as ctx:
+                windows_analyzer._extract_ad_hashes("/tmp", "SYSTEM", "/tmp/ntds.dit")
+
+        self.assertIn("secretsdump.py", str(ctx.exception))
+        self.assertEqual(len(created_dirs), 1)
+        self.assertFalse(os.path.exists(created_dirs[0]))
+
+    def test_extract_windows_hashes_nonzero_exit_cleans_up_temp_dir(self):
+        created_dirs = []
+
+        def fake_exec(cmd):
+            out_prefix = cmd[cmd.index("-outputfile") + 1]
+            created_dirs.append(os.path.dirname(out_prefix))
+            with open(out_prefix + ".sam", "w", encoding="utf-8") as fh:
+                fh.write("partial output\n")
+            return 1
+
+        with patch("src.analyzers.windows_analyzer.execution_helper", side_effect=fake_exec):
+            with self.assertRaises(RuntimeError) as ctx:
+                windows_analyzer._extract_windows_hashes("/tmp")
+
+        self.assertIn("secretsdump.py", str(ctx.exception))
+        self.assertEqual(len(created_dirs), 1)
+        self.assertFalse(os.path.exists(created_dirs[0]))
+
+    def test_extract_windows_hashes_uses_isolated_temp_output(self):
+        output_files = []
+
+        def fake_exec(cmd):
+            out_prefix = cmd[cmd.index("-outputfile") + 1]
+            output_files.append(out_prefix)
+            with open(out_prefix + ".sam", "w", encoding="utf-8") as fh:
+                fh.write("admin:1000:aad3:hash1:::\n")
+            return 0
+
+        with patch("src.analyzers.windows_analyzer.execution_helper", side_effect=fake_exec):
+            windows_analyzer._extract_windows_hashes("/tmp")
+            windows_analyzer._extract_windows_hashes("/tmp")
+
+        self.assertEqual(len(output_files), 2)
+        self.assertNotEqual(output_files[0], output_files[1])
+        for out_prefix in output_files:
+            self.assertFalse(os.path.exists(os.path.dirname(out_prefix)))
+
+    def test_extract_ad_hashes_uses_isolated_temp_output(self):
+        output_files = []
+
+        def fake_exec(cmd):
+            out_prefix = cmd[cmd.index("-outputfile") + 1]
+            output_files.append(out_prefix)
+            with open(out_prefix + ".ntds", "w", encoding="utf-8") as fh:
+                fh.write("admin:1000:aad3:hash1:::\n")
+            return 0
+
+        with patch("src.analyzers.windows_analyzer.execution_helper", side_effect=fake_exec):
+            windows_analyzer._extract_ad_hashes("/tmp", "SYSTEM", "/tmp/ntds.dit")
+            windows_analyzer._extract_ad_hashes("/tmp", "SYSTEM", "/tmp/ntds.dit")
+
+        self.assertEqual(len(output_files), 2)
+        self.assertNotEqual(output_files[0], output_files[1])
+        for out_prefix in output_files:
+            self.assertFalse(os.path.exists(os.path.dirname(out_prefix)))
 
 if __name__ == "__main__":
     unittest.main()
