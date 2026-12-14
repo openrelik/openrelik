@@ -388,3 +388,39 @@ def test_process_log_file_with_skip_and_fields():
         with open(report_file, "r", encoding="utf-8") as fh:
             report_content = fh.read()
         assert "Skipped logs: 1" in report_content
+
+
+def test_process_log_entry_does_not_leak_fields_across_entries():
+    """Each log entry starts with a clean record without leaking prior fields or message."""
+    log = GoogleCloudLog()
+
+    entry1 = json.dumps({
+        "timestamp": "2025-01-01T00:00:00Z",
+        "severity": "NOTICE",
+        "protoPayload": {
+            "serviceName": "compute.googleapis.com",
+            "methodName": "compute.instances.insert",
+            "resourceName": "projects/p/zones/z/instances/vm-1",
+            "authenticationInfo": {"principalEmail": "alice@example.com"},
+            "requestMetadata": {"callerIp": "203.0.113.10"},
+        },
+    })
+    entry2 = json.dumps({
+        "timestamp": "2025-01-01T00:05:00Z",
+        "textPayload": "second log message",
+    })
+
+    rec1 = log.process_log_entry(entry1)
+    rec2 = log.process_log_entry(entry2)
+
+    assert rec1["principal_email"] == "alice@example.com"
+    assert rec1["caller_ip"] == "203.0.113.10"
+    assert "alice@example.com" in rec1["message"]
+
+    assert rec2["payload_type"] == "textPayload"
+    assert rec2["message"] == "second log message"
+    assert "principal_email" not in rec2
+    assert "caller_ip" not in rec2
+    assert "service_name" not in rec2
+    assert "method_name" not in rec2
+    assert "severity" not in rec2

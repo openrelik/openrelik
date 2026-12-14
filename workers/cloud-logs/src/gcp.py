@@ -78,6 +78,7 @@ def command(
         Base64-encoded dictionary containing task results.
     """
     input_files = get_input_files(pipe_result, input_files or [])
+    task_config = task_config or {}
     output_files = []
     base_command = ["cloud-logs.py"]
     base_command_string = " ".join(base_command)
