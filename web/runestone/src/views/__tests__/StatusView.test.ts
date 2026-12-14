@@ -46,6 +46,7 @@ vi.mock('@/api', async (importOriginal) => {
       workflows: {
         ...actual.api.workflows,
         active: vi.fn(),
+        get: vi.fn(),
       },
       configs: {
         ...actual.api.configs,
@@ -553,5 +554,29 @@ describe('StatusView', () => {
     expect(view.text()).toContain('Fast NVMe')
     expect(view.text()).toContain('Case 55')
     expect(view.text()).toContain('celery@strings-1')
+  })
+
+  it('starts loading workflow in parallel when clicking an active workflow link', async () => {
+    vi.mocked(api.taskqueue.status).mockResolvedValue(sampleCluster)
+    vi.mocked(api.workflows.active).mockResolvedValue(sampleWorkflows)
+    vi.mocked(api.configs.status).mockResolvedValue(sampleStorage)
+    vi.mocked(api.workflows.get).mockResolvedValue({
+      id: 101,
+      uuid: 'wf-uuid-101',
+      display_name: 'Plaso Run',
+      spec_json: null,
+      files: [],
+      tasks: [],
+      folder: { id: 55 },
+    })
+
+    const view = await mountStatusView()
+    const firstWorkflowLink = view.get(
+      'section[aria-label="Active workflows"] a[href="/folder/55"]',
+    )
+    await firstWorkflowLink.trigger('click')
+    await flushPromises()
+
+    expect(api.workflows.get).toHaveBeenCalledWith(55, 101, expect.anything())
   })
 })

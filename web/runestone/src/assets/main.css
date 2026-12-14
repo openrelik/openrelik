@@ -280,6 +280,7 @@ limitations under the License.
   html {
     @apply bg-canvas text-ink font-sans antialiased;
     color-scheme: dark;
+    interpolate-size: allow-keywords;
   }
 
   body {
@@ -348,6 +349,18 @@ limitations under the License.
   }
   .annotation-line-flash {
     animation: annotation-line-flash 750ms var(--ease-standard);
+  }
+
+  /* Content arriving after a loading placeholder fades in calmly inside the
+     already-rendered shell. Reduced motion neutralizes this via the rule below. */
+  .workflow-reveal {
+    opacity: 1;
+    transition: opacity 120ms var(--ease-standard);
+  }
+  @starting-style {
+    .workflow-reveal {
+      opacity: 0;
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {

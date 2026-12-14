@@ -33,6 +33,7 @@ import directives from '@/directives'
 import { useItemsStore } from '@/stores/items'
 import { useModalStore } from '@/stores/modals'
 import { useWorkflowsStore } from '@/stores/workflows'
+import type { QueryState } from '@/composables/useQueryCache'
 import type { Task, TaskGroup, Workflow } from '@/types/workflow'
 
 vi.mock('@/api', async (importOriginal) => {
@@ -180,7 +181,8 @@ describe('WorkflowPanel', () => {
   }
 
   function mountPanel(props: {
-    workflow: Workflow
+    workflow?: Workflow
+    state?: QueryState
     selectedId: string | null
     producerId: string | null
   }) {
@@ -571,5 +573,183 @@ describe('WorkflowPanel', () => {
     resolveCopy(makeWorkflowRecord(999, 3333, false))
     await flushPromises()
     expect(wrapper.emitted('copied')).toBeUndefined()
+  })
+
+  it('renders persistent loading shell, delayed loading text, error retry, and ignores shortcuts before workflow loads', async () => {
+    const loadingState: QueryState = {
+      status: 'loading',
+      isFetching: true,
+      error: null,
+      errorStatus: null,
+      fetchedAt: 0,
+    }
+    const { wrapper } = mountPanel({
+      workflow: undefined,
+      state: loadingState,
+      selectedId: null,
+      producerId: null,
+    })
+
+    // Header shell and h-48 dotted graph well render immediately without right-side controls or WorkflowGraph.
+    expect(wrapper.find('button[aria-label="Collapse workflow"]').exists()).toBe(true)
+    expect(wrapper.find('[role="group"][aria-label="Workflow view"]').exists()).toBe(false)
+    expect(wrapper.findComponent(WorkflowGraph).exists()).toBe(false)
+    const body = wrapper.findAll('.border-b.border-border')[1]!
+    expect(body.classes()).toContain('h-48')
+    expect(body.find('.bg-canvas').exists()).toBe(true)
+
+    // Loading text stays invisible until 200ms.
+    expect(wrapper.text()).toContain('Loading workflow…')
+    expect(wrapper.find('span.invisible').exists()).toBe(true)
+    await vi.advanceTimersByTimeAsync(200)
+    await nextTick()
+    expect(wrapper.find('span.invisible').exists()).toBe(false)
+
+    // Keyboard shortcuts are safe no-ops while loading.
+    for (const init of [
+      { key: 'a', bubbles: true },
+      { key: 'f', bubbles: true },
+      { key: 'Delete', bubbles: true },
+      { key: 'Enter', shiftKey: true, bubbles: true },
+    ]) {
+      window.dispatchEvent(new KeyboardEvent('keydown', init))
+    }
+    expect(useModalStore().isModalOpen('run')).toBe(false)
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+
+    // Error state renders Retry button and emits retry when clicked.
+    await wrapper.setProps({
+      state: {
+        status: 'error',
+        isFetching: false,
+        error: 'Gateway timeout',
+        errorStatus: 504,
+        fetchedAt: 0,
+      },
+    })
+    await nextTick()
+    expect(wrapper.text()).toContain('Could not load workflow: Gateway timeout')
+    await wrapper.get('[role="alert"] button').trigger('click')
+    expect(wrapper.emitted('retry')).toHaveLength(1)
+
+    // Remembered tree view uses the compact h-32 bg-surface well.
+    localStorage.setItem('openrelik.workflow.view', JSON.stringify('tree'))
+    const treeMount = mountPanel({
+      workflow: undefined,
+      state: loadingState,
+      selectedId: null,
+      producerId: null,
+    })
+    const treeBody = treeMount.wrapper.findAll('.border-b.border-border')[1]!
+    expect(treeBody.classes()).toContain('h-32')
+    expect(treeBody.find('.bg-surface').exists()).toBe(true)
+  })
+
+  it('reveals and settles smoothly on load (native interpolate-size and fallback), and skips reveal when already cached', async () => {
+    const workflow = seedWorkflow([makeGroup('g1', [makeTask('t1')])], true)
+    const successState: QueryState = {
+      status: 'success',
+      isFetching: false,
+      error: null,
+      errorStatus: null,
+      fetchedAt: Date.now(),
+    }
+
+    // Cached mount: no workflow-reveal and no height settle transition.
+    const cached = mountPanel({
+      workflow,
+      state: successState,
+      selectedId: null,
+      producerId: null,
+    })
+    expect(cached.wrapper.find('.workflow-reveal').exists()).toBe(false)
+    expect(cached.wrapper.findAll('.border-b.border-border')[1]!.classes()).not.toContain(
+      'transition-[height]',
+    )
+
+    // Native interpolate-size path.
+    vi.stubGlobal('CSS', { supports: () => true })
+    const nativeMount = mountPanel({
+      workflow: undefined,
+      state: { status: 'loading', isFetching: true, error: null, errorStatus: null, fetchedAt: 0 },
+      selectedId: null,
+      producerId: null,
+    })
+    await nativeMount.wrapper.setProps({ workflow, state: successState })
+    await nextTick()
+
+    const nativeBody = nativeMount.wrapper.findAll('.border-b.border-border')[1]!
+    expect(nativeMount.wrapper.find('.workflow-reveal').exists()).toBe(true)
+    expect(nativeBody.classes()).toContain('transition-[height]')
+    expect(nativeBody.classes()).toContain('h-auto')
+
+    const transitionEv = new Event('transitionend')
+    Object.defineProperty(transitionEv, 'propertyName', { value: 'height' })
+    nativeBody.element.dispatchEvent(transitionEv)
+    await nextTick()
+    expect(nativeBody.classes()).not.toContain('transition-[height]')
+
+    // Fallback path (Safari/Firefox without interpolate-size).
+    vi.stubGlobal('CSS', { supports: () => false })
+    const fallbackMount = mountPanel({
+      workflow: undefined,
+      state: { status: 'loading', isFetching: true, error: null, errorStatus: null, fetchedAt: 0 },
+      selectedId: null,
+      producerId: null,
+    })
+    const fallbackBody = fallbackMount.wrapper.findAll('.border-b.border-border')[1]!
+      .element as HTMLElement
+
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this === fallbackBody) return 192
+        if (this.parentElement === fallbackBody) return 320
+        return 0
+      },
+    })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this === fallbackBody) return 191
+        return 0
+      },
+    })
+
+    try {
+      await fallbackMount.wrapper.setProps({ workflow, state: successState })
+      await nextTick()
+      await nextTick()
+
+      expect(fallbackBody.style.height).toBe('321px')
+      expect(fallbackBody.className).toContain('transition-[height]')
+
+      // Timeout fallback clears settling and inline height cleanly.
+      await vi.advanceTimersByTimeAsync(250)
+      await nextTick()
+      expect(fallbackBody.style.height).toBe('')
+      expect(fallbackBody.className).not.toContain('transition-[height]')
+
+      // Resetting workflow to undefined clears reveal/settle, and collapsing mid-settle cancels it.
+      await fallbackMount.wrapper.setProps({ workflow: undefined })
+      await nextTick()
+      await fallbackMount.wrapper.setProps({ workflow, state: successState })
+      await nextTick()
+      await nextTick()
+      expect(fallbackBody.className).toContain('transition-[height]')
+      await fallbackMount.wrapper.get('button[aria-label="Collapse workflow"]').trigger('click')
+      await nextTick()
+      expect(fallbackBody.style.height).toBe('')
+      expect(fallbackBody.className).not.toContain('transition-[height]')
+    } finally {
+      if (origOffsetHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+      }
+      if (origClientHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      }
+    }
   })
 })

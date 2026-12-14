@@ -24,7 +24,6 @@ import FolderToolbar from '@/components/folders/FolderToolbar.vue'
 import CaseRefPopover from '@/components/folders/CaseRefPopover.vue'
 import ItemMenu from '@/components/folders/ItemMenu.vue'
 import PanelResizeHandle from '@/components/base/PanelResizeHandle.vue'
-import LoadState from '@/components/base/LoadState.vue'
 import SlidePane from '@/components/base/SlidePane.vue'
 import TaskInspector from '@/components/workflow/TaskInspector.vue'
 import WorkflowPanel from '@/components/workflow/WorkflowPanel.vue'
@@ -499,6 +498,8 @@ function onRowClick(event: MouseEvent, index: number) {
 /** The cursor on the ".." row, back up to the parent. */
 const UP = -1
 const isWorkflowFolder = computed(() => folder.value?.workflowId !== undefined)
+/** This folder owns a workflow: loaded, or already known from folder metadata. */
+const hasWorkflow = computed(() => !!workflow.value || folder.value?.workflowId !== undefined)
 let cursorPlacedIn: string | undefined
 let focusHandledFor: string | undefined
 
@@ -929,23 +930,22 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
           @dismiss-upload="uploads.dismiss"
         >
           <template #workflow>
-            <WorkflowPanel
-              v-if="workflow"
-              :workflow="workflow"
-              :selected-id="taskId"
-              :producer-id="litProducerId"
-              @select="selectTask"
-              @discard="discard"
-              @copied="router.push(`/folder/${$event}`)"
-            />
-            <LoadState
-              v-else-if="folder?.workflowId !== undefined"
-              class="border-b border-border"
-              :state="workflowState"
-              noun="workflow"
-              :has-content="false"
-              @retry="loadWorkflow(true)"
-            />
+            <!-- Keyed by folder: a known workflow folder opens with its panel shell in
+                 place; a cold link that discovers a workflow after folder load slides
+                 it down cleanly instead of snapping. -->
+            <SlidePane :key="folderId ?? 'root'" :open="hasWorkflow" edge="top">
+              <WorkflowPanel
+                v-if="hasWorkflow"
+                :workflow="workflow"
+                :state="workflowState"
+                :selected-id="taskId"
+                :producer-id="litProducerId"
+                @select="selectTask"
+                @discard="discard"
+                @retry="loadWorkflow(true)"
+                @copied="router.push(`/folder/${$event}`)"
+              />
+            </SlidePane>
           </template>
         </FolderTable>
         <FolderPager
