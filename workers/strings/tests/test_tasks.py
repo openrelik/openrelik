@@ -122,3 +122,98 @@ def test_strings_task_no_output(mock_get_input):
 
     with pytest.raises(RuntimeError, match="No strings extracted"):
         tasks.strings.run(input_files=[], task_config={"ASCII": True})
+
+
+@mock.patch("builtins.open", new_callable=mock.mock_open)
+@mock.patch("src.tasks.telemetry")
+@mock.patch("src.tasks.get_input_files")
+@mock.patch("src.tasks.create_output_file")
+@mock.patch("src.tasks.create_task_result")
+@mock.patch("src.tasks.subprocess.Popen")
+def test_strings_task_skips_disabled_encodings(
+    mock_popen,
+    mock_create_result,
+    mock_create_output,
+    mock_get_input,
+    mock_telemetry,
+    mock_open,
+):
+    """Disabled encoding checkboxes in task_config are skipped."""
+    mock_get_input.return_value = [
+        {"path": "/tmp/test_file.txt", "display_name": "test_file.txt"}
+    ]
+    mock_output_file = mock.Mock()
+    mock_output_file.path = "/tmp/output/test_file.txt.UTF16LE_strings"
+    mock_output_file.to_dict.return_value = {"path": mock_output_file.path}
+    mock_create_output.return_value = mock_output_file
+
+    mock_process = mock.Mock()
+    mock_process.wait.return_value = 0
+    mock_popen.return_value = mock_process
+
+    tasks.strings.run(
+        input_files=[{"path": "/tmp/test_file.txt"}],
+        output_path="/tmp/output",
+        workflow_id="workflow_123",
+        task_config={"ASCII": False, "UTF16LE": True},
+    )
+
+    mock_popen.assert_called_once()
+    args, _ = mock_popen.call_args
+    assert args[0] == ["strings", "-a", "-t", "d", "--encoding", "l", "/tmp/test_file.txt"]
+    mock_create_output.assert_called_once_with(
+        "/tmp/output", display_name="test_file.txt.UTF16LE_strings"
+    )
+
+
+@mock.patch("src.tasks.get_input_files")
+def test_strings_task_none_config(mock_get_input):
+    """Passing task_config=None raises RuntimeError instead of AttributeError."""
+    mock_get_input.return_value = [{"path": "/tmp/test_file.txt"}]
+
+    with pytest.raises(RuntimeError, match="No strings extracted"):
+        tasks.strings.run(input_files=[], task_config=None)
+
+
+@mock.patch("builtins.open", new_callable=mock.mock_open)
+@mock.patch("src.tasks.telemetry")
+@mock.patch("src.tasks.get_input_files")
+@mock.patch("src.tasks.create_output_file")
+@mock.patch("src.tasks.create_task_result")
+@mock.patch("src.tasks.subprocess.Popen")
+def test_strings_task_default_metadata_config(
+    mock_popen,
+    mock_create_result,
+    mock_create_output,
+    mock_get_input,
+    mock_telemetry,
+    mock_open,
+):
+    """Default task_config built from TASK_METADATA runs enabled encodings."""
+    default_config = {
+        option["name"]: option.get("value")
+        for option in tasks.TASK_METADATA["task_config"]
+    }
+    mock_get_input.return_value = [
+        {"path": "/tmp/test_file.txt", "display_name": "test_file.txt"}
+    ]
+    mock_output_file = mock.Mock()
+    mock_output_file.path = "/tmp/output/out"
+    mock_output_file.to_dict.return_value = {"path": mock_output_file.path}
+    mock_create_output.return_value = mock_output_file
+
+    mock_process = mock.Mock()
+    mock_process.wait.return_value = 0
+    mock_popen.return_value = mock_process
+
+    tasks.strings.run(
+        input_files=[{"path": "/tmp/test_file.txt"}],
+        output_path="/tmp/output",
+        workflow_id="workflow_123",
+        task_config=default_config,
+    )
+
+    assert mock_popen.call_count == 2
+    ran_commands = [call.args[0] for call in mock_popen.call_args_list]
+    assert ["strings", "-a", "-t", "d", "--encoding", "l", "/tmp/test_file.txt"] in ran_commands
+    assert ["strings", "-a", "-t", "d", "--encoding", "s", "/tmp/test_file.txt"] in ran_commands

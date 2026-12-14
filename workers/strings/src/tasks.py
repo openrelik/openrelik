@@ -50,6 +50,7 @@ TASK_METADATA = {
                 " endian) encoded strings"
             ),
             "type": "checkbox",
+            "value": True,
         },
         {
             "name": StringsEncoding.ASCII.name,
@@ -59,6 +60,7 @@ TASK_METADATA = {
                 " (single-7-bit-byte) encoded strings"
             ),
             "type": "checkbox",
+            "value": True,
         },
     ],
 }
@@ -93,9 +95,12 @@ def strings(
     telemetry.add_attribute_to_current_span("task_config", task_config)
     telemetry.add_attribute_to_current_span("workflow_id", workflow_id)
 
-    for encoding_name, unused_encoding_enabled in task_config.items():
+    task_config = task_config or {}
+    for encoding_name, encoding_enabled in task_config.items():
         if encoding_name not in StringsEncoding.__members__:
             raise RuntimeError(f"{encoding_name} is not a valid StringsEncoding name")
+        if not encoding_enabled:
+            continue
 
         for input_file in input_files:
             encoding_object = StringsEncoding[encoding_name]
