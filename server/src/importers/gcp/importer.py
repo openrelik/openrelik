@@ -16,7 +16,8 @@ import os
 import uuid
 
 from google.cloud import pubsub_v1, storage
-from openrelik_common import logging
+from openrelik_common import logging, telemetry
+from opentelemetry import trace
 
 from datastores.sql import database
 from datastores.sql.crud.folder import get_folder_from_db
@@ -46,10 +47,15 @@ def download_file_from_gcs(
     Raises:
         Exception: If any error occurs during the download process.
     """
-    bucket = storage_client.bucket(bucket_name)
-    blob = bucket.blob(object_name)
-    blob.download_to_filename(output_path)
-    logger.info(f"Downloaded gs://{bucket_name}/{object_name} to {output_path}")
+    tracer = trace.get_tracer(__name__)
+    with tracer.start_as_current_span("download_file_from_gcs") as span:
+        span.set_attribute("gcs.bucket", bucket_name)
+        span.set_attribute("gcs.object", object_name)
+        span.set_attribute("output_path", output_path)
+        bucket = storage_client.bucket(bucket_name)
+        blob = bucket.blob(object_name)
+        blob.download_to_filename(output_path)
+        logger.info(f"Downloaded gs://{bucket_name}/{object_name} to {output_path}")
 
 
 def process_gcs_message(
@@ -70,81 +76,107 @@ def process_gcs_message(
     Raises:
         Exception: If any error occurs during the processing.
     """
-    # Acknowledge the message immediately to prevent reprocessing
-    message.ack()
+    tracer = trace.get_tracer(__name__)
+    with tracer.start_as_current_span("process_gcs_message") as span:
+        # Acknowledge the message immediately to prevent reprocessing
+        message.ack()
 
-    # Extract GCS data from the Pub/Sub message
-    data = json.loads(message.data.decode("utf-8"))
-    bucket_name = data["bucket"]
-    object_name = data["name"]
-    object_size = int(data["size"])
+        # Extract GCS data from the Pub/Sub message
+        data = json.loads(message.data.decode("utf-8"))
+        bucket_name = data["bucket"]
+        object_name = data["name"]
+        object_size = int(data["size"])
 
-    logger.info(f"Processing GCS file: gs://{bucket_name}/{object_name}")
+        span.set_attribute("gcs.bucket", bucket_name)
+        span.set_attribute("gcs.object", object_name)
+        span.set_attribute("gcs.object_size", object_size)
 
-    # Skip processing if the file is in the root bucket or is a directory
-    if "/" not in object_name:
-        logger.info("File is in root bucket, skipping import.")
-        return
+        logger.info(f"Processing GCS file: gs://{bucket_name}/{object_name}")
 
-    if object_name.endswith("/"):
-        logger.info("GCS directory created, nothing to import.")
-        return
+        # Skip processing if the file is in the root bucket or is a directory
+        if "/" not in object_name:
+            logger.info("File is in root bucket, skipping import.")
+            span.set_attribute("import.skipped", True)
+            span.set_attribute("import.skip_reason", "root_bucket")
+            return
 
-    # Extract file metadata
-    try:
-        folder_id, filename, file_extension, output_filename = extract_file_info(
-            object_name
-        )
-    except ValueError as e:
-        logger.error(f"Error extracting file metadata: {e}")
-        return
+        if object_name.endswith("/"):
+            logger.info("GCS directory created, nothing to import.")
+            span.set_attribute("import.skipped", True)
+            span.set_attribute("import.skip_reason", "directory")
+            return
 
-    # Get folder information from the database
-    folder = get_folder_from_db(db, folder_id)
-    if not folder:
-        logger.error(f"Folder with ID {folder_id} not found in OpenRelik.")
-        return
+        # Extract file metadata
+        try:
+            folder_id, filename, file_extension, output_filename = extract_file_info(
+                object_name
+            )
+        except ValueError as e:
+            logger.error(f"Error extracting file metadata: {e}")
+            span.record_exception(e)
+            span.set_status(trace.StatusCode.ERROR, str(e))
+            return
 
-    # Construct the output path
-    output_path = os.path.join(folder.path, output_filename)
+        span.set_attribute("folder_id", folder_id)
+        span.set_attribute("filename", filename)
 
-    # Download the file from GCS
-    storage_client = storage.Client(project=PROJECT_ID)
-    try:
-        download_file_from_gcs(storage_client, bucket_name, object_name, output_path)
-    except Exception as e:  # We don't know what exceptions the GCS client might raise.
-        logger.error(f"Error downloading file from GCS: {e}")
-        return
+        # Get folder information from the database
+        folder = get_folder_from_db(db, folder_id)
+        if not folder:
+            error_msg = f"Folder with ID {folder_id} not found in OpenRelik."
+            logger.error(error_msg)
+            span.set_status(trace.StatusCode.ERROR, error_msg)
+            return
 
-    # Create file record in the database
-    new_file_db = create_file_record(
-        db,
-        filename,
-        uuid.UUID(output_filename.split(".")[0]),
-        file_extension,
-        folder.id,
-        ROBOT_ACCOUNT_USER_ID,
-    )
+        # Construct the output path
+        output_path = os.path.join(folder.path, output_filename)
 
-    # Generate file hashes (consider moving this to a background job)
-    # Only calculate hashes for files less than 10MB.
-    if object_size < HASH_SIZE_LIMIT:
-        generate_hashes(new_file_db.id)
+        # Download the file from GCS
+        storage_client = storage.Client(project=PROJECT_ID)
+        try:
+            download_file_from_gcs(
+                storage_client, bucket_name, object_name, output_path
+            )
+        # We don't know what exceptions the GCS client might raise.
+        except Exception as e:
+            logger.error(f"Error downloading file from GCS: {e}")
+            span.record_exception(e)
+            span.set_status(trace.StatusCode.ERROR, str(e))
+            return
 
-    logger.info(f"Successfully processed gs://{bucket_name}/{object_name}")
+        # Create file record in the database
+        with tracer.start_as_current_span("create_file_record"):
+            new_file_db = create_file_record(
+                db,
+                filename,
+                uuid.UUID(output_filename.split(".")[0]),
+                file_extension,
+                folder.id,
+                ROBOT_ACCOUNT_USER_ID,
+            )
+        span.set_attribute("file_id", new_file_db.id)
+
+        # Generate file hashes (consider moving this to a background job)
+        # Only calculate hashes for files less than 10MB.
+        if object_size < HASH_SIZE_LIMIT:
+            with tracer.start_as_current_span("generate_hashes"):
+                generate_hashes(new_file_db.id)
+
+        logger.info(f"Successfully processed gs://{bucket_name}/{object_name}")
 
 
 def main() -> None:
     """
     Main function to subscribe to Pub/Sub messages and process GCS events.
 
-    This function initializes a Pub/Sub subscriber client, subscribes to the 
+    This function initializes a Pub/Sub subscriber client, subscribes to the
     specified subscription path, and listens for incoming messages.
     Each message is then processed by the process_gcs_message function.
     """
     if not ROBOT_ACCOUNT_USER_ID:
         logger.error("ROBOT_ACCOUNT_USER_ID environment variable is not set.")
         return
+    telemetry.setup_telemetry("openrelik-gcp-importer")
     try:
         # Create a Pub/Sub subscriber client
         subscriber = pubsub_v1.SubscriberClient()
