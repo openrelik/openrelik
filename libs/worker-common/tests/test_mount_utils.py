@@ -1617,36 +1617,42 @@ class TestBlockDeviceNbdFallback(unittest.TestCase):
         self.assertTrue(pid_seen_at_fdisk)
         self.assertEqual(sleep_calls, 3)
 
-    def test_NbdSetupBreaksLoopIfMockedGetFreeNbdDeviceRepeatsDevice(self):
-        fake_redis = FakeStrictRedis(server_type="redis")
+    def test_WaitForNbdCleanChecksAfterFinalSleep(self):
         bd = mount_utils.BlockDevice("/mock/disk.qcow2")
-
-        def run_cmd(cmd, **_kwargs):
-            if cmd[:2] == ["sudo", "fdisk"]:
-                return subprocess.CompletedProcess(
-                    args=cmd, stdout="", stderr="Input/output error", returncode=1
-                )
-            return subprocess.CompletedProcess(
-                args=cmd, stdout="", stderr="", returncode=0
-            )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             sys_block = Path(tmpdir)
-            self._create_sysfs_nbd(sys_block, "nbd0", size="0\n")
-            with (
-                _patch_qcow2_setup(
-                    bd,
-                    fake_redis,
-                    sys_block_path=sys_block,
-                    subprocess_side_effect=run_cmd,
-                ),
-                patch.object(bd, "_get_free_nbd_device", return_value="/dev/nbd0") as mock_free,
-            ):
-                with self.assertRaises(RuntimeError) as exc:
-                    bd.setup()
+            dev_dir = self._create_sysfs_nbd(
+                sys_block, "nbd0", size="204800\n", pid="4321\n"
+            )
+            sleep_calls = 0
 
-        self.assertIn("Error fdisk: failed probing:", str(exc.exception))
-        self.assertEqual(mock_free.call_count, 2)
+            def fake_sleep(_seconds):
+                nonlocal sleep_calls
+                sleep_calls += 1
+                if sleep_calls == 2:
+                    (dev_dir / "pid").unlink()
+                    (dev_dir / "size").write_text("0\n", encoding="utf-8")
+
+            with (
+                patch.object(mount_utils.BlockDevice, "SYS_BLOCK_PATH", sys_block),
+                patch.object(
+                    mount_utils.BlockDevice, "NBD_DETACH_TIMEOUT_SECONDS", 0.2
+                ),
+                patch.object(
+                    mount_utils.BlockDevice, "NBD_POLL_INTERVAL_SECONDS", 0.1
+                ),
+                patch(
+                    "openrelik_worker_common.mount_utils.time.sleep",
+                    side_effect=fake_sleep,
+                ),
+                self.assertNoLogs(
+                    "openrelik_worker_common.mount_utils", level="WARNING"
+                ),
+            ):
+                self.assertTrue(bd._wait_for_nbd_clean("/dev/nbd0"))
+
+        self.assertEqual(sleep_calls, 2)
 
     def test_NbdSetupWhenFallbackDevicesLockedRaisesProbeError(self):
         fake_redis = FakeStrictRedis(server_type="redis")

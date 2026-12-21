@@ -346,6 +346,9 @@ class BlockDevice:
                 return True
             time.sleep(self.NBD_POLL_INTERVAL_SECONDS)
 
+        if self._is_nbd_device_clean(devname):
+            return True
+
         logger.warning(
             f"NBD device {devname} did not report clean in sysfs after disconnect"
         )
@@ -447,10 +450,8 @@ class BlockDevice:
 
         for _ in range(self.MAX_NBD_DEVICES + 1):
             try:
-                blkdevice = (
-                    self._get_free_nbd_device(excluded_devices=attempted_devices)
-                    if attempted_devices
-                    else self._get_free_nbd_device()
+                blkdevice = self._get_free_nbd_device(
+                    excluded_devices=attempted_devices
                 )
             except RuntimeError:
                 if last_error_message is not None:
@@ -458,8 +459,6 @@ class BlockDevice:
                     raise RuntimeError(last_error_message)
                 raise
 
-            if blkdevice in attempted_devices:
-                break
             attempted_devices.add(blkdevice)
 
             nbdsetup_command = [
