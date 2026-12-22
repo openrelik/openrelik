@@ -16,6 +16,7 @@ import contextlib
 import gc
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -689,60 +690,91 @@ class Utils(unittest.TestCase):
         pass
 
 
-class TestBlockDeviceRedisLock(unittest.TestCase):
-    """Unit tests for QCOW2 NBD Redis lock renewal and safe idempotent release."""
-
-    @contextlib.contextmanager
-    def _patch_qcow2_setup(
-        self,
-        bd: mount_utils.BlockDevice,
-        fake_redis: FakeStrictRedis,
-        *,
-        hostname: str = "test_host",
-        subprocess_side_effect=None,
-        blkinfo_side_effect=None,
-    ):
-        subprocess_kwargs = (
-            {"side_effect": subprocess_side_effect}
-            if subprocess_side_effect is not None
-            else {
-                "return_value": subprocess.CompletedProcess(
-                    args=[], stdout="", stderr="", returncode=0
-                )
-            }
-        )
-        blkinfo_kwargs = (
-            {"side_effect": blkinfo_side_effect}
-            if blkinfo_side_effect is not None
-            else {"return_value": {"blockdevices": []}}
-        )
-        with (
+@contextlib.contextmanager
+def _patch_qcow2_setup(
+    bd: mount_utils.BlockDevice,
+    fake_redis: FakeStrictRedis,
+    *,
+    hostname: str = "test_host",
+    sys_block_path: Path | None = None,
+    subprocess_side_effect=None,
+    blkinfo_side_effect=None,
+    sleep_side_effect=None,
+):
+    subprocess_kwargs = (
+        {"side_effect": subprocess_side_effect}
+        if subprocess_side_effect is not None
+        else {
+            "return_value": subprocess.CompletedProcess(
+                args=[], stdout="", stderr="", returncode=0
+            )
+        }
+    )
+    blkinfo_kwargs = (
+        {"side_effect": blkinfo_side_effect}
+        if blkinfo_side_effect is not None
+        else {"return_value": {"blockdevices": []}}
+    )
+    sleep_kwargs = (
+        {"side_effect": sleep_side_effect}
+        if sleep_side_effect is not None
+        else {}
+    )
+    with contextlib.ExitStack() as stack:
+        if sys_block_path is not None:
+            stack.enter_context(
+                patch.object(mount_utils.BlockDevice, "SYS_BLOCK_PATH", sys_block_path)
+            )
+        stack.enter_context(
             patch(
                 "openrelik_worker_common.mount_utils.pathlib.Path.exists",
                 return_value=True,
-            ),
-            patch.object(bd, "_required_tools_available", return_value=True),
-            patch.object(bd, "_required_modules_loaded"),
+            )
+        )
+        stack.enter_context(
+            patch.object(bd, "_required_tools_available", return_value=True)
+        )
+        stack.enter_context(patch.object(bd, "_required_modules_loaded"))
+        stack.enter_context(
             patch(
                 "openrelik_worker_common.mount_utils.redis.Redis.from_url",
                 return_value=fake_redis,
-            ),
-            patch.object(bd, "_get_hostname", return_value=hostname),
-            patch("openrelik_worker_common.mount_utils.time.sleep"),
+            )
+        )
+        stack.enter_context(patch.object(bd, "_get_hostname", return_value=hostname))
+        stack.enter_context(
+            patch("openrelik_worker_common.mount_utils.time.sleep", **sleep_kwargs)
+        )
+        stack.enter_context(
             patch(
                 "openrelik_worker_common.mount_utils.subprocess.run",
                 **subprocess_kwargs,
-            ),
-            patch.object(bd, "_blkinfo", **blkinfo_kwargs),
-            patch.object(bd, "_parse_partitions", return_value=[]),
-        ):
-            yield
+            )
+        )
+        stack.enter_context(patch.object(bd, "_blkinfo", **blkinfo_kwargs))
+        stack.enter_context(patch.object(bd, "_parse_partitions", return_value=[]))
+        yield
+
+
+class TestBlockDeviceRedisLock(unittest.TestCase):
+    """Unit tests for QCOW2 NBD Redis lock renewal and safe idempotent release."""
+
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        sys_block_patch = patch.object(
+            mount_utils.BlockDevice,
+            "SYS_BLOCK_PATH",
+            Path(tmpdir.name) / "missing_sys_block",
+        )
+        sys_block_patch.start()
+        self.addCleanup(sys_block_patch.stop)
 
     def _setup_qcow2_block_device(
         self, fake_redis: FakeStrictRedis, hostname: str = "test_host"
     ) -> mount_utils.BlockDevice:
         bd = mount_utils.BlockDevice("/mock/disk.qcow2")
-        with self._patch_qcow2_setup(bd, fake_redis, hostname=hostname):
+        with _patch_qcow2_setup(bd, fake_redis, hostname=hostname):
             bd.setup()
         return bd
 
@@ -827,7 +859,7 @@ class TestBlockDeviceRedisLock(unittest.TestCase):
     def test_SetupFailureStopsRenewalAndReleasesRedisLock(self):
         fake_redis = FakeStrictRedis(server_type="redis")
         bd = mount_utils.BlockDevice("/mock/disk.qcow2")
-        with self._patch_qcow2_setup(
+        with _patch_qcow2_setup(
             bd, fake_redis, blkinfo_side_effect=RuntimeError("lsblk failed")
         ):
             with self.assertRaises(RuntimeError) as ctx:
@@ -860,7 +892,7 @@ class TestBlockDeviceRedisLock(unittest.TestCase):
         with (
             patch.object(mount_utils.BlockDevice, "LOCK_TIMEOUT_SECONDS", 30),
             patch.object(mount_utils.BlockDevice, "LOCK_RENEW_INTERVAL_SECONDS", 0.05),
-            self._patch_qcow2_setup(
+            _patch_qcow2_setup(
                 bd,
                 fake_redis,
                 subprocess_side_effect=run_cmd,
@@ -891,7 +923,7 @@ class TestBlockDeviceRedisLock(unittest.TestCase):
                 args=cmd, stdout="", stderr="not a qcow2 file", returncode=1
             )
 
-        with self._patch_qcow2_setup(bd, fake_redis, subprocess_side_effect=run_cmd):
+        with _patch_qcow2_setup(bd, fake_redis, subprocess_side_effect=run_cmd):
             with self.assertRaises(RuntimeError):
                 bd.setup()
 
@@ -1164,6 +1196,555 @@ class TestBlockDeviceFsType(unittest.TestCase):
                 "WARNING:openrelik_worker_common.mount_utils:Ignoring partition /dev/loop0p1 as fs type not available!"
             ],
         )
+
+
+class TestBlockDeviceNbdFallback(unittest.TestCase):
+    """Tests for NBD sysfs health checks, failover, and detach verification."""
+
+    @staticmethod
+    def _create_sysfs_nbd(
+        sys_block_path: Path,
+        name: str,
+        *,
+        size: str = "0\n",
+        pid: str | None = None,
+        partitions: tuple[str, ...] = (),
+    ) -> Path:
+        dev_dir = sys_block_path / name
+        dev_dir.mkdir(parents=True, exist_ok=True)
+        (dev_dir / "size").write_text(size, encoding="utf-8")
+        if pid is not None:
+            (dev_dir / "pid").write_text(pid, encoding="utf-8")
+        for part in partitions:
+            (dev_dir / part).mkdir(parents=True, exist_ok=True)
+        return dev_dir
+
+    def test_GetFreeNbdDeviceSkipsSysfsDirtyDevices(self):
+        fake_redis = FakeStrictRedis(server_type="redis")
+        bd = mount_utils.BlockDevice("/mock/disk.qcow2")
+        bd.redis_client = fake_redis
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            self._create_sysfs_nbd(sys_block, "nbd0", size="0\n", pid="1234\n")
+            self._create_sysfs_nbd(sys_block, "nbd1", size="204800\n")
+            self._create_sysfs_nbd(
+                sys_block, "nbd2", size="0\n", partitions=("nbd2p1",)
+            )
+            self._create_sysfs_nbd(sys_block, "nbd3", size="0\n")
+
+            with (
+                patch.object(
+                    mount_utils.BlockDevice,
+                    "SYS_BLOCK_PATH",
+                    sys_block,
+                ),
+                patch.object(bd, "_get_hostname", return_value="test_host"),
+                patch.object(mount_utils.BlockDevice, "MAX_NBD_DEVICES", 3),
+                self.assertLogs(
+                    "openrelik_worker_common.mount_utils", level="WARNING"
+                ) as cm,
+            ):
+                try:
+                    dev = bd._get_free_nbd_device()
+                finally:
+                    bd._release_redis_lock()
+
+        self.assertEqual(dev, "/dev/nbd3")
+        for skipped in ("nbd0", "nbd1", "nbd2"):
+            self.assertIsNone(fake_redis.get(f"test_host-/dev/{skipped}"))
+        self.assertFalse(any(entry.startswith("ERROR:") for entry in cm.output))
+
+    def test_GetFreeNbdDeviceSkipsMissingSysfsDevice(self):
+        fake_redis = FakeStrictRedis(server_type="redis")
+        bd = mount_utils.BlockDevice("/mock/disk.qcow2")
+        bd.redis_client = fake_redis
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            # Only nbd1 exists under sysfs while nbd0 is absent.
+            self._create_sysfs_nbd(sys_block, "nbd1", size="0\n")
+
+            with (
+                patch.object(
+                    mount_utils.BlockDevice,
+                    "SYS_BLOCK_PATH",
+                    sys_block,
+                ),
+                patch.object(bd, "_get_hostname", return_value="test_host"),
+                patch.object(mount_utils.BlockDevice, "MAX_NBD_DEVICES", 1),
+            ):
+                try:
+                    dev = bd._get_free_nbd_device()
+                finally:
+                    bd._release_redis_lock()
+
+        self.assertEqual(dev, "/dev/nbd1")
+        self.assertIsNone(fake_redis.get("test_host-/dev/nbd0"))
+
+    def test_NbdSetupFallsBackToNextDeviceOnFdiskError(self):
+        fake_redis = FakeStrictRedis(server_type="redis")
+        bd = mount_utils.BlockDevice("/mock/disk.qcow2")
+        commands = []
+
+        def run_cmd(cmd, **_kwargs):
+            commands.append(cmd)
+            if cmd[:4] == ["sudo", "fdisk", "-l", "/dev/nbd0"]:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    stdout="",
+                    stderr="fdisk: cannot open /dev/nbd0: Input/output error\n",
+                    returncode=1,
+                )
+            return subprocess.CompletedProcess(
+                args=cmd, stdout="", stderr="", returncode=0
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            self._create_sysfs_nbd(sys_block, "nbd0", size="0\n")
+            self._create_sysfs_nbd(sys_block, "nbd1", size="0\n")
+
+            with (
+                patch.object(mount_utils.BlockDevice, "MAX_NBD_DEVICES", 2),
+                _patch_qcow2_setup(
+                    bd,
+                    fake_redis,
+                    sys_block_path=sys_block,
+                    subprocess_side_effect=run_cmd,
+                ),
+                self.assertLogs(
+                    "openrelik_worker_common.mount_utils", level="WARNING"
+                ) as cm,
+            ):
+                try:
+                    bd.setup()
+                    self.assertEqual(bd.blkdevice, "/dev/nbd1")
+                    self.assertIsNotNone(fake_redis.get("test_host-/dev/nbd1"))
+                finally:
+                    if bd.blkdevice:
+                        bd.umount()
+
+        self.assertTrue(
+            any(cmd == ["sudo", "qemu-nbd", "--disconnect", "/dev/nbd0"] for cmd in commands)
+        )
+        self.assertTrue(
+            any(cmd[:4] == ["sudo", "fdisk", "-l", "/dev/nbd1"] for cmd in commands)
+        )
+        self.assertIsNone(fake_redis.get("test_host-/dev/nbd0"))
+        self.assertIsNone(fake_redis.get("test_host-/dev/nbd1"))
+        self.assertFalse(any(entry.startswith("ERROR:") for entry in cm.output))
+        self.assertTrue(any(entry.startswith("WARNING:") for entry in cm.output))
+
+    def test_NbdSetupFallsBackOnQemuNbdDeviceBusyError(self):
+        fake_redis = FakeStrictRedis(server_type="redis")
+        bd = mount_utils.BlockDevice("/mock/disk.qcow2")
+        commands = []
+
+        def run_cmd(cmd, **_kwargs):
+            commands.append(cmd)
+            if "--connect" in cmd and "/dev/nbd0" in cmd:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    stdout="",
+                    stderr="qemu-nbd: Failed to open /dev/nbd0: Device or resource busy\n",
+                    returncode=1,
+                )
+            return subprocess.CompletedProcess(
+                args=cmd, stdout="", stderr="", returncode=0
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            self._create_sysfs_nbd(sys_block, "nbd0", size="0\n")
+            self._create_sysfs_nbd(sys_block, "nbd1", size="0\n")
+
+            with (
+                patch.object(mount_utils.BlockDevice, "MAX_NBD_DEVICES", 2),
+                _patch_qcow2_setup(
+                    bd,
+                    fake_redis,
+                    sys_block_path=sys_block,
+                    subprocess_side_effect=run_cmd,
+                ),
+                self.assertLogs(
+                    "openrelik_worker_common.mount_utils", level="WARNING"
+                ) as cm,
+            ):
+                try:
+                    bd.setup()
+                    self.assertEqual(bd.blkdevice, "/dev/nbd1")
+                    self.assertIsNone(fake_redis.get("test_host-/dev/nbd0"))
+                    self.assertIsNotNone(fake_redis.get("test_host-/dev/nbd1"))
+                finally:
+                    if bd.blkdevice:
+                        bd.umount()
+
+        self.assertFalse(
+            any(
+                cmd == ["sudo", "qemu-nbd", "--disconnect", "/dev/nbd0"]
+                for cmd in commands
+            )
+        )
+        self.assertFalse(any(entry.startswith("ERROR:") for entry in cm.output))
+
+    def test_NbdSetupKeepsFailedDetachDeviceLockedWhenMovingToNextDevice(self):
+        fake_redis = FakeStrictRedis(server_type="redis")
+        bd = mount_utils.BlockDevice("/mock/disk.qcow2")
+
+        def run_cmd(cmd, **_kwargs):
+            if cmd[:4] == ["sudo", "fdisk", "-l", "/dev/nbd0"]:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    stdout="",
+                    stderr="fdisk: cannot open /dev/nbd0: Input/output error\n",
+                    returncode=1,
+                )
+            if cmd == ["sudo", "qemu-nbd", "--disconnect", "/dev/nbd0"]:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    stdout="",
+                    stderr="Failed to disconnect /dev/nbd0\n",
+                    returncode=1,
+                )
+            return subprocess.CompletedProcess(
+                args=cmd, stdout="", stderr="", returncode=0
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            self._create_sysfs_nbd(sys_block, "nbd0", size="0\n")
+            self._create_sysfs_nbd(sys_block, "nbd1", size="0\n")
+
+            with (
+                patch.object(mount_utils.BlockDevice, "MAX_NBD_DEVICES", 2),
+                _patch_qcow2_setup(
+                    bd,
+                    fake_redis,
+                    sys_block_path=sys_block,
+                    subprocess_side_effect=run_cmd,
+                ),
+                self.assertLogs(
+                    "openrelik_worker_common.mount_utils", level="WARNING"
+                ) as cm,
+            ):
+                try:
+                    bd.setup()
+                    self.assertEqual(bd.blkdevice, "/dev/nbd1")
+                    self.assertIsNotNone(fake_redis.get("test_host-/dev/nbd0"))
+                    self.assertIsNotNone(fake_redis.get("test_host-/dev/nbd1"))
+                finally:
+                    if bd.blkdevice:
+                        bd.umount()
+
+        self.assertFalse(any(entry.startswith("ERROR:") for entry in cm.output))
+
+    def test_NbdSetupAllDevicesFailFdiskLogsErrorAndReleasesLocks(self):
+        fake_redis = FakeStrictRedis(server_type="redis")
+        bd = mount_utils.BlockDevice("/mock/disk.qcow2")
+        commands = []
+
+        def run_cmd(cmd, **_kwargs):
+            commands.append(cmd)
+            if cmd[:2] == ["sudo", "fdisk"]:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    stdout="",
+                    stderr=f"fdisk: cannot open {cmd[3]}: Input/output error\n",
+                    returncode=1,
+                )
+            return subprocess.CompletedProcess(
+                args=cmd, stdout="", stderr="", returncode=0
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            self._create_sysfs_nbd(sys_block, "nbd0", size="0\n")
+            self._create_sysfs_nbd(sys_block, "nbd1", size="0\n")
+
+            with (
+                patch.object(mount_utils.BlockDevice, "MAX_NBD_DEVICES", 1),
+                _patch_qcow2_setup(
+                    bd,
+                    fake_redis,
+                    sys_block_path=sys_block,
+                    subprocess_side_effect=run_cmd,
+                ),
+                self.assertLogs(
+                    "openrelik_worker_common.mount_utils", level="WARNING"
+                ) as cm,
+            ):
+                with self.assertRaises(RuntimeError) as exc:
+                    bd.setup()
+
+        self.assertIn("Error fdisk: failed probing:", str(exc.exception))
+        self.assertIsNone(bd.blkdevice)
+        self.assertIsNone(bd.redis_lock)
+        self.assertIsNone(fake_redis.get("test_host-/dev/nbd0"))
+        self.assertIsNone(fake_redis.get("test_host-/dev/nbd1"))
+        self.assertTrue(
+            any(cmd == ["sudo", "qemu-nbd", "--disconnect", "/dev/nbd0"] for cmd in commands)
+        )
+        self.assertTrue(
+            any(cmd == ["sudo", "qemu-nbd", "--disconnect", "/dev/nbd1"] for cmd in commands)
+        )
+        self.assertTrue(any(entry.startswith("ERROR:") for entry in cm.output))
+
+    def test_NbdSetupFailsFastOnImageErrorEvenIfFilenameContainsNbd(self):
+        fake_redis = FakeStrictRedis(server_type="redis")
+        bd = mount_utils.BlockDevice("/mock/nbd0_image.qcow2")
+        commands = []
+
+        def run_cmd(cmd, **_kwargs):
+            commands.append(cmd)
+            return subprocess.CompletedProcess(
+                args=cmd,
+                stdout="",
+                stderr="qemu-nbd: Could not open '/mock/nbd0_image.qcow2': not a qcow2 file\n",
+                returncode=1,
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            self._create_sysfs_nbd(sys_block, "nbd0", size="0\n")
+            self._create_sysfs_nbd(sys_block, "nbd1", size="0\n")
+
+            with (
+                patch.object(mount_utils.BlockDevice, "MAX_NBD_DEVICES", 2),
+                _patch_qcow2_setup(
+                    bd,
+                    fake_redis,
+                    sys_block_path=sys_block,
+                    subprocess_side_effect=run_cmd,
+                ),
+            ):
+                with self.assertRaises(RuntimeError) as exc:
+                    bd.setup()
+
+        self.assertIn("Error running qemu-nbd:", str(exc.exception))
+        self.assertEqual(len(commands), 1)
+        self.assertIsNone(fake_redis.get("test_host-/dev/nbd0"))
+
+    def test_DetachDeviceWaitsUntilNbdSysfsClean(self):
+        fake_redis = FakeStrictRedis(server_type="redis")
+        bd = mount_utils.BlockDevice("/mock/disk.qcow2")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            dev_dir = self._create_sysfs_nbd(sys_block, "nbd0", size="0\n")
+
+            with _patch_qcow2_setup(bd, fake_redis, sys_block_path=sys_block):
+                bd.setup()
+
+            # Simulate active NBD state in sysfs that clears on the 2nd poll.
+            (dev_dir / "size").write_text("204800\n", encoding="utf-8")
+            (dev_dir / "pid").write_text("4321\n", encoding="utf-8")
+            (dev_dir / "nbd0p1").mkdir()
+
+            sleep_calls = 0
+
+            def fake_sleep(_seconds):
+                nonlocal sleep_calls
+                sleep_calls += 1
+                if sleep_calls == 2:
+                    (dev_dir / "pid").unlink()
+                    (dev_dir / "nbd0p1").rmdir()
+                    (dev_dir / "size").write_text("0\n", encoding="utf-8")
+
+            with (
+                patch.object(
+                    mount_utils.BlockDevice,
+                    "SYS_BLOCK_PATH",
+                    sys_block,
+                ),
+                patch(
+                    "openrelik_worker_common.mount_utils.time.sleep",
+                    side_effect=fake_sleep,
+                ),
+                patch(
+                    "openrelik_worker_common.mount_utils.subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        args=[], stdout="", stderr="", returncode=0
+                    ),
+                ),
+            ):
+                bd.umount()
+
+        self.assertEqual(sleep_calls, 2)
+        self.assertIsNone(bd.blkdevice)
+        self.assertIsNone(fake_redis.get("test_host-/dev/nbd0"))
+
+    def test_WaitForNbdReadyPollsUntilPidAppears(self):
+        fake_redis = FakeStrictRedis(server_type="redis")
+        bd = mount_utils.BlockDevice("/mock/disk.qcow2")
+        pid_seen_at_fdisk = False
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            dev_dir = self._create_sysfs_nbd(sys_block, "nbd0", size="0\n")
+            sleep_calls = 0
+
+            def fake_sleep(_seconds):
+                nonlocal sleep_calls
+                sleep_calls += 1
+                if sleep_calls == 2:
+                    (dev_dir / "pid").write_text("9999\n", encoding="utf-8")
+                    (dev_dir / "size").write_text("204800\n", encoding="utf-8")
+
+            def run_cmd(cmd, **_kwargs):
+                nonlocal pid_seen_at_fdisk
+                if cmd[:2] == ["sudo", "fdisk"]:
+                    pid_seen_at_fdisk = os.path.lexists(dev_dir / "pid")
+                return subprocess.CompletedProcess(
+                    args=cmd, stdout="", stderr="", returncode=0
+                )
+
+            with _patch_qcow2_setup(
+                bd,
+                fake_redis,
+                sys_block_path=sys_block,
+                subprocess_side_effect=run_cmd,
+                sleep_side_effect=fake_sleep,
+            ):
+                try:
+                    bd.setup()
+                finally:
+                    if bd.blkdevice:
+                        (dev_dir / "pid").unlink(missing_ok=True)
+                        (dev_dir / "size").write_text("0\n", encoding="utf-8")
+                        bd.umount()
+
+        self.assertTrue(pid_seen_at_fdisk)
+        self.assertEqual(sleep_calls, 3)
+
+    def test_WaitForNbdCleanChecksAfterFinalSleep(self):
+        bd = mount_utils.BlockDevice("/mock/disk.qcow2")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            dev_dir = self._create_sysfs_nbd(
+                sys_block, "nbd0", size="204800\n", pid="4321\n"
+            )
+            sleep_calls = 0
+
+            def fake_sleep(_seconds):
+                nonlocal sleep_calls
+                sleep_calls += 1
+                if sleep_calls == 2:
+                    (dev_dir / "pid").unlink()
+                    (dev_dir / "size").write_text("0\n", encoding="utf-8")
+
+            with (
+                patch.object(mount_utils.BlockDevice, "SYS_BLOCK_PATH", sys_block),
+                patch.object(
+                    mount_utils.BlockDevice, "NBD_DETACH_TIMEOUT_SECONDS", 0.2
+                ),
+                patch.object(
+                    mount_utils.BlockDevice, "NBD_POLL_INTERVAL_SECONDS", 0.1
+                ),
+                patch(
+                    "openrelik_worker_common.mount_utils.time.sleep",
+                    side_effect=fake_sleep,
+                ),
+                self.assertNoLogs(
+                    "openrelik_worker_common.mount_utils", level="WARNING"
+                ),
+            ):
+                self.assertTrue(bd._wait_for_nbd_clean("/dev/nbd0"))
+
+        self.assertEqual(sleep_calls, 2)
+
+    def test_NbdSetupWhenFallbackDevicesLockedRaisesProbeError(self):
+        fake_redis = FakeStrictRedis(server_type="redis")
+        other_lock = fake_redis.lock(
+            name="test_host-/dev/nbd1", timeout=60, blocking=False
+        )
+        other_lock.acquire()
+
+        bd = mount_utils.BlockDevice("/mock/disk.qcow2")
+
+        def run_cmd(cmd, **_kwargs):
+            if cmd[:4] == ["sudo", "fdisk", "-l", "/dev/nbd0"]:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    stdout="",
+                    stderr="fdisk: cannot open /dev/nbd0: Input/output error\n",
+                    returncode=1,
+                )
+            return subprocess.CompletedProcess(
+                args=cmd, stdout="", stderr="", returncode=0
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            self._create_sysfs_nbd(sys_block, "nbd0", size="0\n")
+            self._create_sysfs_nbd(sys_block, "nbd1", size="0\n")
+
+            with (
+                patch.object(mount_utils.BlockDevice, "MAX_NBD_DEVICES", 1),
+                _patch_qcow2_setup(
+                    bd,
+                    fake_redis,
+                    sys_block_path=sys_block,
+                    subprocess_side_effect=run_cmd,
+                ),
+                self.assertLogs(
+                    "openrelik_worker_common.mount_utils", level="ERROR"
+                ),
+            ):
+                with self.assertRaises(RuntimeError) as exc:
+                    bd.setup()
+
+        self.assertIn("Error fdisk: failed probing:", str(exc.exception))
+        self.assertIsNone(fake_redis.get("test_host-/dev/nbd0"))
+        self.assertIsNotNone(fake_redis.get("test_host-/dev/nbd1"))
+
+    def test_DetachTimeoutWarnsAndSubsequentCallSkipsDirtyNbdDevice(self):
+        fake_redis = FakeStrictRedis(server_type="redis")
+        bd1 = mount_utils.BlockDevice("/mock/disk1.qcow2")
+        bd2 = mount_utils.BlockDevice("/mock/disk2.qcow2")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_block = Path(tmpdir)
+            dev0_dir = self._create_sysfs_nbd(sys_block, "nbd0", size="0\n")
+            self._create_sysfs_nbd(sys_block, "nbd1", size="0\n")
+
+            with _patch_qcow2_setup(bd1, fake_redis, sys_block_path=sys_block):
+                bd1.setup()
+
+            # Simulate wedged kernel state that does not clear on disconnect.
+            (dev0_dir / "size").write_text("204800\n", encoding="utf-8")
+            (dev0_dir / "pid").write_text("4321\n", encoding="utf-8")
+
+            with (
+                patch.object(
+                    mount_utils.BlockDevice, "NBD_DETACH_TIMEOUT_SECONDS", 0.2
+                ),
+                patch.object(
+                    mount_utils.BlockDevice, "NBD_POLL_INTERVAL_SECONDS", 0.1
+                ),
+                _patch_qcow2_setup(bd1, fake_redis, sys_block_path=sys_block),
+                self.assertLogs(
+                    "openrelik_worker_common.mount_utils", level="WARNING"
+                ) as cm,
+            ):
+                bd1.umount()
+
+            self.assertFalse(any(entry.startswith("ERROR:") for entry in cm.output))
+            self.assertTrue(
+                any("did not report clean in sysfs" in entry for entry in cm.output)
+            )
+
+            with (
+                patch.object(mount_utils.BlockDevice, "MAX_NBD_DEVICES", 1),
+                _patch_qcow2_setup(bd2, fake_redis, sys_block_path=sys_block),
+            ):
+                try:
+                    bd2.setup()
+                    self.assertEqual(bd2.blkdevice, "/dev/nbd1")
+                finally:
+                    if bd2.blkdevice:
+                        bd2.umount()
 
 
 if __name__ == "__main__":

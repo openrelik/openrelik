@@ -59,6 +59,10 @@ class BlockDevice:
     LOCK_TIMEOUT_SECONDS = 6 * 60 * 60  #: Default 6 hours
     LOCK_RENEW_INTERVAL_SECONDS = 60 * 60  #: Renew every 1 hour while mounted
     MAX_MOUNTPATH_SIZE = 500  #: Default 500
+    NBD_READY_TIMEOUT_SECONDS = 1.0  #: Max wait for qemu-nbd to expose sysfs pid
+    NBD_DETACH_TIMEOUT_SECONDS = 2.0  #: Max wait for NBD sysfs state to reset on disconnect
+    NBD_POLL_INTERVAL_SECONDS = 0.1  #: Poll interval for NBD sysfs checks
+    SYS_BLOCK_PATH = pathlib.Path("/sys/block")
 
     def __init__(
         self,
@@ -272,13 +276,125 @@ class BlockDevice:
 
         return hostname
 
-    def _get_free_nbd_device(self):
+    def _has_nbd_sysfs(self) -> bool:
+        """Return True when kernel sysfs NBD entries are present on this host."""
+        try:
+            return any(
+                entry.name.startswith("nbd")
+                for entry in os.scandir(self.SYS_BLOCK_PATH)
+            )
+        except OSError:
+            return False
+
+    def _is_nbd_device_clean(self, devname: str) -> bool:
+        """Return True if the NBD device appears unused and clean in kernel sysfs."""
+        if not self._has_nbd_sysfs():
+            return True
+
+        dev_basename = os.path.basename(devname)
+        sys_dir = os.path.join(self.SYS_BLOCK_PATH, dev_basename)
+        try:
+            entries = {entry.name for entry in os.scandir(sys_dir)}
+        except OSError:
+            return False
+
+        if "pid" in entries:
+            return False
+
+        part_prefix = f"{dev_basename}p"
+        if any(name.startswith(part_prefix) for name in entries):
+            return False
+
+        if "size" in entries:
+            try:
+                with open(os.path.join(sys_dir, "size"), encoding="utf-8") as size_fh:
+                    if int(size_fh.read().strip()) != 0:
+                        return False
+            except (OSError, ValueError):
+                return False
+
+        return True
+
+    def _wait_for_nbd_ready(self, devname: str) -> None:
+        """Wait briefly for qemu-nbd to activate the NBD device before probing."""
+        if not self._has_nbd_sysfs():
+            time.sleep(0.2)
+            return
+
+        pid_path = os.path.join(
+            self.SYS_BLOCK_PATH, os.path.basename(devname), "pid"
+        )
+        max_attempts = max(
+            1, int(self.NBD_READY_TIMEOUT_SECONDS / self.NBD_POLL_INTERVAL_SECONDS)
+        )
+        for _ in range(max_attempts):
+            if os.path.lexists(pid_path):
+                time.sleep(self.NBD_POLL_INTERVAL_SECONDS)
+                return
+            time.sleep(self.NBD_POLL_INTERVAL_SECONDS)
+
+    def _wait_for_nbd_clean(self, devname: str) -> bool:
+        """Wait briefly for NBD kernel/udev state to clear after disconnect."""
+        if not self._has_nbd_sysfs():
+            return True
+
+        max_attempts = max(
+            1, int(self.NBD_DETACH_TIMEOUT_SECONDS / self.NBD_POLL_INTERVAL_SECONDS)
+        )
+        for _ in range(max_attempts):
+            if self._is_nbd_device_clean(devname):
+                return True
+            time.sleep(self.NBD_POLL_INTERVAL_SECONDS)
+
+        if self._is_nbd_device_clean(devname):
+            return True
+
+        logger.warning(
+            f"NBD device {devname} did not report clean in sysfs after disconnect"
+        )
+        return False
+
+    @staticmethod
+    def _is_nbd_device_error(
+        devname: str, stderr: str | None, stdout: str | None
+    ) -> bool:
+        """Return True if qemu-nbd failed on the NBD device rather than the image."""
+        combined = f"{stderr or ''} {stdout or ''}".lower()
+        return (
+            devname.lower() in combined
+            or "nbd socket" in combined
+            or "device or resource busy" in combined
+        )
+
+    def _cleanup_failed_nbd_attempt(self, blkdevice: str) -> None:
+        """Detach a connected NBD device after a probe failure and release its lock.
+
+        Keeps the Redis lock held until its TTL when disconnecting the device
+        fails so subsequent callers do not reuse a wedged device.
+        """
+        try:
+            self._detach_device(warn_only=True)
+        except RuntimeError as detach_error:
+            logger.warning(
+                f"Error detaching {blkdevice} after fdisk failure: {detach_error}"
+            )
+            self.blkdevice = None
+            self._stop_lock_renewal()
+            self.redis_lock = None
+            return
+
+        self._release_redis_lock()
+
+    def _get_free_nbd_device(self, excluded_devices: set[str] | None = None):
         """Find and lock free NBD device until unlocked or timeout.
         NOTE: if running this in a container (e.g. Docker or k8s) the NBD device assignment is
         done in kernel space. This means that the locks need to done on the kernel namespace level and
         not on the container level. To make sure this works you need to set the environment variable
         NODENAME on container startup to the name of the host the container runtime engine is running on.
         For k8s that is the Node and for Docker that is the actual host the docker engine runs on.
+
+        Args:
+            excluded_devices: Optional NBD device paths to skip in this attempt.
 
         Returns:
             str: NBD device name
@@ -287,8 +403,11 @@ class BlockDevice:
             RuntimeError: if no free nbd device was found.
         """
         hostname = self._get_hostname()
+        excluded = excluded_devices or set()
         for device_number in range(self.MAX_NBD_DEVICES + 1):
             devname = f"/dev/nbd{device_number}"
+            if devname in excluded:
+                continue
             lock = self.redis_client.lock(
                 name=f"{hostname}-{devname}",
                 timeout=self.LOCK_TIMEOUT_SECONDS,
@@ -296,6 +415,17 @@ class BlockDevice:
                 thread_local=False,
             )
             if lock.acquire():
+                if not self._is_nbd_device_clean(devname):
+                    logger.warning(
+                        f"Skipping NBD device {devname}: device is not clean in sysfs"
+                    )
+                    try:
+                        lock.release()
+                    except RedisError as err:
+                        logger.warning(
+                            f"Could not release skipped Redis lock {lock.name}: {err}"
+                        )
+                    continue
                 self.redis_lock = lock
                 self._start_lock_renewal()
                 logger.info(
@@ -314,60 +444,84 @@ class BlockDevice:
         Raises:
             RuntimeError: if there was an error running qemu-nbd or fdisk.
         """
-        # Get and lock a free nbd device
-        blkdevice = self._get_free_nbd_device()
-        nbdsetup_command = [
-            "sudo",
-            "qemu-nbd",
-            "--read-only",
-            "--connect",
-            blkdevice,
-            self.image_path,
-        ]
+        attempted_devices: set[str] = set()
+        last_error_message: str | None = None
+        last_log_message: str | None = None
 
-        process = subprocess.run(
-            nbdsetup_command, capture_output=True, check=False, text=True
-        )
-        if process.returncode == 0:
+        for _ in range(self.MAX_NBD_DEVICES + 1):
+            try:
+                blkdevice = self._get_free_nbd_device(
+                    excluded_devices=attempted_devices
+                )
+            except RuntimeError:
+                if last_error_message is not None:
+                    logger.error(last_log_message or last_error_message)
+                    raise RuntimeError(last_error_message)
+                raise
+
+            attempted_devices.add(blkdevice)
+
+            nbdsetup_command = [
+                "sudo",
+                "qemu-nbd",
+                "--read-only",
+                "--connect",
+                blkdevice,
+                self.image_path,
+            ]
+            process = subprocess.run(
+                nbdsetup_command, capture_output=True, check=False, text=True
+            )
+            if process.returncode != 0:
+                last_log_message = (
+                    f"qemu-nbd: failed creating {blkdevice} for {self.image_path}: "
+                    f"{process.stderr} {process.stdout}"
+                )
+                last_error_message = (
+                    f"Error running qemu-nbd: {process.stderr} {process.stdout}"
+                )
+                if self._is_nbd_device_error(blkdevice, process.stderr, process.stdout):
+                    logger.warning(last_log_message)
+                    self._release_redis_lock()
+                    continue
+                logger.error(last_log_message)
+                raise RuntimeError(last_error_message)
+
             self.blkdevice = blkdevice
             logger.info(
                 f"qemu-nbd: success creating {self.blkdevice} for {self.image_path}"
             )
-        else:
-            logger.error(
-                f"qemu-nbd: failed creating {blkdevice} for {self.image_path}: {process.stderr} {process.stdout}"
-            )
-            raise RuntimeError(
-                f"Error running qemu-nbd: {process.stderr} {process.stdout}"
-            )
 
-        # This sleep is needed for qemu-nbd to activate the nbd device
-        time.sleep(0.2)
+            self._wait_for_nbd_ready(self.blkdevice)
 
-        # Probe partitions with fdisk
-        fdisk_command = [
-            "sudo",
-            "fdisk",
-            "-l",
-            self.blkdevice.strip(),
-        ]
+            # Probe partitions with fdisk
+            fdisk_command = [
+                "sudo",
+                "fdisk",
+                "-l",
+                self.blkdevice.strip(),
+            ]
+            process = subprocess.run(
+                fdisk_command, capture_output=True, check=False, text=True
+            )
+            if process.returncode == 0:
+                logger.info(
+                    f"fdisk: success probing {self.blkdevice} for {self.image_path}"
+                )
+                return self.blkdevice
 
-        process = subprocess.run(
-            fdisk_command, capture_output=True, check=False, text=True
-        )
-        if process.returncode == 0:
-            logger.info(
-                f"fdisk: success probing {self.blkdevice} for {self.image_path}"
+            last_log_message = (
+                f"fdisk: failed probing {self.blkdevice} for {self.image_path}: "
+                f"{process.stderr} {process.stdout}"
             )
-        else:
-            logger.error(
-                f"fdisk: failed probing {self.blkdevice} for {self.image_path}: {process.stderr} {process.stdout}"
-            )
-            raise RuntimeError(
+            last_error_message = (
                 f"Error fdisk: failed probing: {process.stderr} {process.stdout}"
             )
+            logger.warning(last_log_message)
+            self._cleanup_failed_nbd_attempt(blkdevice)
 
-        return self.blkdevice
+        logger.error(last_log_message or last_error_message)
+        raise RuntimeError(last_error_message)
 
     def _ewfmount(self) -> str:
         """Mount an EWF image and return the raw ewf1 image path.
@@ -764,8 +918,12 @@ class BlockDevice:
         for mountpoint in removed:
             self.mountpoints.remove(mountpoint)
 
-    def _detach_device(self):
+    def _detach_device(self, warn_only: bool = False):
         """Cleanup block devices for BlockDevice instance.
+
+        Args:
+            warn_only: Log detach failures at WARNING level instead of ERROR
+                when the caller handles recovery.
 
         Returns: None
 
@@ -779,10 +937,13 @@ class BlockDevice:
 
         process = subprocess.run(command, capture_output=True, check=False, text=True)
         if process.returncode == 0:
+            if "nbd" in self.blkdevice:
+                self._wait_for_nbd_clean(self.blkdevice)
             logger.info(f"Detached {self.blkdevice} succes!")
             self.blkdevice = None
         else:
-            logger.error(f"Detached {self.blkdevice} failed!")
+            log_fn = logger.warning if warn_only else logger.error
+            log_fn(f"Detached {self.blkdevice} failed!")
             raise RuntimeError(
                 f"Error detaching block device: {process.stderr} {process.stdout}"
             )
