@@ -768,16 +768,16 @@ test = [
 
 [[package]]
 name = "openrelik-worker-common"
-version = "0.18.0"
+version = "0.18.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "debugpy" },
     { name = "redis" },
     { name = "structlog" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3f/5e/16a6633b6d3d6314c8d9cb05d037a6c2359532d2b4452b575ba91a2672ed/openrelik_worker_common-0.18.0.tar.gz", hash = "sha256:ce4c6798f11bc29aa069a0023093595e1c9dc74b6eb08c5e13b4f27212f8d0ce", size = 78660, upload-time = "2026-11-08T13:39:54.727Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/db/40/cabca971bbdaf51c550fcf4b6ce8d0c405c0844b5dd55abfe83b021a5e08/openrelik_worker_common-0.18.1.tar.gz", hash = "sha256:0909da357e05a3a830a6d5e48446bdf9e33a03c07d603127e9a55f80ef4ee1b0", size = 87422, upload-time = "2026-12-28T15:03:17.727Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e0/60/aa846e37e5e9a36bab1baf38c6cb8d89c0d91e0b68fdfc3c2ddada1f9616/openrelik_worker_common-0.18.0-py3-none-any.whl", hash = "sha256:df606a503dca30d2c9dd16482d76c675106f6bbf9b366ff5ae9a8f3e0848d183", size = 27119, upload-time = "2026-11-08T13:39:53.446Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/bc/bff6cbbe0a09e19dd1d83e3094b4a52fbcae3e096b9f8d64af5b941133f9/openrelik_worker_common-0.18.1-py3-none-any.whl", hash = "sha256:d230b3a0b44769927f0afd2ae374aad450ab9c8af6a2bea39b82aa66013ec4ba", size = 29442, upload-time = "2026-12-28T15:03:16.662Z" },
 ]
 
 [[package]]
