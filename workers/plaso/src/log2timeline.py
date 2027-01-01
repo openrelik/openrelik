@@ -25,6 +25,7 @@ from openrelik_common import telemetry
 from openrelik_common.logging import Logger
 from openrelik_worker_common.archive_utils import extract_archive
 from openrelik_worker_common.file_utils import create_output_file
+from openrelik_worker_common.reporting import Priority, Report
 from openrelik_worker_common.task_utils import (
     create_task_result,
     get_input_files,
@@ -49,6 +50,9 @@ for plugin in parser_manager.GetNamesOfParsersWithPlugins():
 # to plaso.cli.helpers.archives
 archive_names_dict = ExtractionTool._SUPPORTED_ARCHIVE_TYPES
 archive_names = list(archive_names_dict.keys())
+
+# Message printed by log2timeline.py when the input has no supported file system.
+NO_SUPPORTED_FILE_SYSTEM_MESSAGE = "No supported file system found in source."
 
 # Task name used to register and route the task to the correct queue.
 TASK_NAME = "openrelik-worker-plaso.tasks.log2timeline"
@@ -345,9 +349,45 @@ def log2timeline(
             status_dict = log2timeline_status_to_dict(f.read())
             self.send_event("task-progress", data=status_dict)
         time.sleep(3)
-    logger.info(process.stdout.read())
+    stdout_text = process.stdout.read()
+    logger.info(stdout_text)
+    stderr_text = ""
     if process.stderr:
-        process_plaso_cli_logs(process.stderr.read(), logger)
+        stderr_text = process.stderr.read()
+        process_plaso_cli_logs(stderr_text, logger)
+
+    if process.returncode:
+        temp_plaso_file.close()
+        if temp_dir and os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        if os.path.exists(output_file.path):
+            os.remove(output_file.path)
+
+        cli_output = f"{stdout_text}\n{stderr_text}"
+        if NO_SUPPORTED_FILE_SYSTEM_MESSAGE in cli_output:
+            # Unformatted, empty or swap-only disk images are expected evidence;
+            # report them instead of failing the task on an empty storage file.
+            logger.warning(
+                f"log2timeline.py found no supported file system in the input: {command_string}"
+            )
+            report = Report("Plaso Log2Timeline report")
+            report.summary = "No supported file system found in the input; no timeline was created."
+            report.priority = Priority.LOW
+            report.add_section().add_paragraph(
+                "log2timeline.py could not find a supported file system in the input "
+                "(for example an unformatted, empty or swap-only disk image)."
+            )
+            return create_task_result(
+                output_files=[],
+                workflow_id=workflow_id,
+                command=command_string,
+                meta={"plaso_version": str(plaso_version)},
+                task_report=report.to_dict(),
+            )
+
+        raise RuntimeError(
+            f"log2timeline.py exited with code {process.returncode}: {cli_output.strip()}"
+        )
 
     # TODO: File feature request in Plaso to get these methods public.
     pinfo = pinfo_tool.PinfoTool()
