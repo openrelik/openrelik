@@ -163,6 +163,7 @@ def fake_subprocess(monkeypatch):
     class _FakeProcess:
         def __init__(self, returncode=0, stdout="", stderr=""):
             self._returncode = returncode
+            self.returncode = returncode
             self.stdout = MagicMock()
             self.stdout.read.return_value = stdout
             self.stderr = MagicMock()
@@ -738,6 +739,7 @@ def test_log2timeline_status_progress_polling(tmp_path, bound_task, monkeypatch)
         def __init__(self, status_path):
             self.status_path = status_path
             self.poll_count = 0
+            self.returncode = 0
             self.stdout = MagicMock()
             self.stdout.read.return_value = ""
             self.stderr = MagicMock()
@@ -841,3 +843,54 @@ def test_log2timeline_telemetry_recorded(tmp_path, fake_subprocess, bound_task, 
     mock_telemetry.assert_any_call("input_files", inputs)
     mock_telemetry.assert_any_call("task_config", config)
     mock_telemetry.assert_any_call("workflow_id", "wf-telemetry")
+
+
+def test_log2timeline_no_supported_file_system_warns_and_skips_pinfo(
+    tmp_path, fake_subprocess, bound_task, monkeypatch
+):
+    """A non-zero exit with 'No supported file system' returns an empty result and a report."""
+    fake_subprocess.returncode = 1
+    fake_subprocess.stdout = "No supported file system found in source.\n"
+
+    def fail_pinfo(*args, **kwargs):
+        raise AssertionError("PinfoTool must not be used when log2timeline.py failed")
+
+    monkeypatch.setattr(log2timeline.pinfo_tool, "PinfoTool", fail_pinfo)
+
+    input_files = [{"path": str(tmp_path / "swap.qcow2"), "display_name": "swap.qcow2"}]
+    result = _decode(
+        log2timeline.log2timeline(
+            bound_task,
+            input_files=input_files,
+            output_path=str(tmp_path),
+            workflow_id="wf-1",
+            task_config={},
+        )
+    )
+
+    assert result["output_files"] == []
+    assert result["task_report"]["summary"].startswith("No supported file system")
+    assert not list(tmp_path.glob("*.plaso"))
+
+
+def test_log2timeline_unexpected_failure_raises_runtime_error(
+    tmp_path, fake_subprocess, bound_task, monkeypatch
+):
+    """Other non-zero exits raise a clear error instead of a PinfoTool BadConfigOption."""
+    fake_subprocess.returncode = 2
+    fake_subprocess.stdout = "boom\n"
+
+    def fail_pinfo(*args, **kwargs):
+        raise AssertionError("PinfoTool must not be used when log2timeline.py failed")
+
+    monkeypatch.setattr(log2timeline.pinfo_tool, "PinfoTool", fail_pinfo)
+
+    input_files = [{"path": str(tmp_path / "disk.raw"), "display_name": "disk.raw"}]
+    with pytest.raises(RuntimeError, match="exited with code 2"):
+        log2timeline.log2timeline(
+            bound_task,
+            input_files=input_files,
+            output_path=str(tmp_path),
+            workflow_id="wf-1",
+            task_config={},
+        )
